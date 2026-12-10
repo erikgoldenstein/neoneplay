@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/neoneplay-ontology",
+    "crates/neoneplay-auth",
+    "crates/neoneplay-core",
+    "crates/neoneplay-storage",
+    "crates/neoneplay-proxy",
+    "crates/neoneplay-ui",
+    "crates/neoneplay-app",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+neoneplay-ontology = { path = "crates/neoneplay-ontology" }
+neoneplay-auth = { path = "crates/neoneplay-auth" }
+neoneplay-core = { path = "crates/neoneplay-core" }
+neoneplay-storage = { path = "crates/neoneplay-storage" }
+neoneplay-ui = { path = "crates/neoneplay-ui" }
+
+# GPUI 0.3 (standalone Apache-2.0, native + web)
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false }
+
+# Async & HTTP
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "fs", "set-header", "trace"] }
+
+# Serialization & Data
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Ontology build-time parser
+oxttl = "0.1"
+oxrdf = "0.2"
+
+# Native platform helpers
+directories = "5"
+keyring = "3"
+open = "5"
+
+# WASM platform helpers
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Storage", "Location", "Navigator", "Clipboard", "console"] }
+console_error_panic_hook = "0.1"
+
+# Testing
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

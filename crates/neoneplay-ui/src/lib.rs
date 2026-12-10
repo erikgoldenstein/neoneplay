@@ -1,0 +1,1233 @@
+pub mod canvas;
+pub mod header;
+pub mod modals;
+pub mod runtime;
+pub mod state;
+pub mod text_input;
+pub mod theme;
+
+use chrono::Utc;
+use gpui::{
+    App, Context, Entity, InteractiveElement, ParentElement, Render, Styled, Window, div,
+    prelude::*, px, rgb,
+};
+use neoneplay_auth::{AuthCredentials, AuthMethod, SecretBundle, ServerConfig, TokenManager};
+use neoneplay_core::{
+    CanvasDocument, CanvasEdge, CanvasPoint, CanvasViewport, ChangeHistoryEntry,
+    CreateAccessDelegationInput, CreateLogisticsEventInput, CreateSubscriptionInput,
+    CreateVerificationInput, HistorySource, LoSnapshot, OneRecordClient, RequestStatus,
+    build_change_payload, diff_property_rows, flatten_properties, jsonld::is_valid_http_url,
+};
+use neoneplay_ontology::{CustomOntologySource, OntologyRegistry, OntologyVersion};
+use neoneplay_storage::AppConfig;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+use crate::state::{ActiveModal, CARD_WIDTH, HubState, LoNodeState, ToastMessage};
+use crate::text_input::SimpleTextInput;
+use crate::theme::Theme;
+
+/// Form state for the Server Manager modal.
+pub struct ServerForm {
+    pub editing_id: Option<Uuid>,
+    pub org_name: Entity<SimpleTextInput>,
+    pub base_url: Entity<SimpleTextInput>,
+    pub color: String,
+    pub auth_kind: ServerAuthKind,
+    pub use_proxy: bool,
+    pub auto_accept: bool,
+    pub static_token: Entity<SimpleTextInput>,
+    pub token_url: Entity<SimpleTextInput>,
+    pub issuer_url: Entity<SimpleTextInput>,
+    pub client_id: Entity<SimpleTextInput>,
+    pub client_secret: Entity<SimpleTextInput>,
+    pub scopes: Entity<SimpleTextInput>,
+    pub idp_hint: Entity<SimpleTextInput>,
+    pub proxy_url_input: Entity<SimpleTextInput>,
+    // Custom extension ontology inputs
+    pub custom_ont_name: Entity<SimpleTextInput>,
+    pub custom_ont_prefix: Entity<SimpleTextInput>,
+    pub custom_ont_ttl: Entity<SimpleTextInput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerAuthKind {
+    None,
+    StaticBearer,
+    ClientCredentials,
+    OidcPkceSso,
+}
+
+impl ServerAuthKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No Auth",
+            Self::StaticBearer => "Static Bearer",
+            Self::ClientCredentials => "OAuth2 Client Creds",
+            Self::OidcPkceSso => "OIDC / SAML SSO (PKCE)",
+        }
+    }
+}
+
+/// Form state for Create LO, Events, and ONE Record 2.3.0 Hub modals.
+pub struct ModalForms {
+    pub create_lo_class: String,
+    pub create_lo_filter: Entity<SimpleTextInput>,
+    pub create_lo_server_id: Option<Uuid>,
+    // Events / Bulk Events
+    pub event_is_status_update: bool,
+    pub event_name: Entity<SimpleTextInput>,
+    pub event_code: Entity<SimpleTextInput>,
+    pub event_time_type: String,
+    pub event_org_uri: Entity<SimpleTextInput>,
+    pub event_piece_count: Entity<SimpleTextInput>,
+    pub event_tm_ref: Entity<SimpleTextInput>,
+    // Action Request lookup
+    pub action_req_uri_input: Entity<SimpleTextInput>,
+    // Subscriptions
+    pub sub_subscriber_uri: Entity<SimpleTextInput>,
+    pub sub_topic: Entity<SimpleTextInput>,
+    pub sub_topic_type: String,
+    // Access Delegation
+    pub del_partner_uri: Entity<SimpleTextInput>,
+    pub del_lo_uri: Entity<SimpleTextInput>,
+    pub del_desc: Entity<SimpleTextInput>,
+    // Verification Request
+    pub ver_lo_uri: Entity<SimpleTextInput>,
+    pub ver_desc: Entity<SimpleTextInput>,
+    // Network JSON Import/Export
+    pub network_json_input: Entity<SimpleTextInput>,
+}
+
+/// Root GPUI view for NE:ONE Play.
+pub struct NeonePlayApp {
+    pub config: AppConfig,
+    pub ontology: OntologyRegistry,
+    pub client: OneRecordClient,
+    pub search_input: Entity<SimpleTextInput>,
+    pub add_node_mode: bool,
+    pub nodes: HashMap<String, LoNodeState>,
+    pub edges: Vec<CanvasEdge>,
+    pub viewport: CanvasViewport,
+    pub dragging_node: Option<(String, f32, f32)>,
+    pub panning_canvas: Option<(f32, f32)>,
+    pub active_modal: ActiveModal,
+    pub server_form: ServerForm,
+    pub modal_forms: ModalForms,
+    pub hub: HubState,
+    pub toast: Option<ToastMessage>,
+}
+
+impl NeonePlayApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let config = neoneplay_storage::load_config().unwrap_or_default();
+        let token_mgr = TokenManager::new(config.proxy_url.clone());
+
+        for srv in &config.servers {
+            token_mgr.upsert_server(srv.clone());
+            let secret = neoneplay_storage::load_secret(srv.id);
+            token_mgr.set_credentials(srv.id, AuthCredentials::from(secret));
+        }
+        for prof in &config.auth_profiles {
+            token_mgr.upsert_profile(prof.clone());
+            let secret = neoneplay_storage::load_secret(prof.id);
+            token_mgr.set_credentials(prof.id, AuthCredentials::from(secret));
+        }
+
+        let client = OneRecordClient::new(token_mgr);
+
+        let search_input = cx.new(|cx| SimpleTextInput::new("Search or paste ONE Record URI...", false, cx));
+        let proxy_default = config.proxy_url.clone().unwrap_or_default();
+
+        let server_form = ServerForm {
+            editing_id: None,
+            org_name: cx.new(|cx| SimpleTextInput::new("Organization Name (e.g. AIRLINE XYZ)", false, cx)),
+            base_url: cx.new(|cx| SimpleTextInput::new("https://neone.example.org", false, cx)),
+            color: "#DD7373".to_string(),
+            auth_kind: ServerAuthKind::None,
+            use_proxy: true,
+            auto_accept: false,
+            static_token: cx.new(|cx| SimpleTextInput::new("Bearer Token", true, cx)),
+            token_url: cx.new(|cx| SimpleTextInput::new("https://idp.example.org/realms/neone/protocol/openid-connect/token", false, cx)),
+            issuer_url: cx.new(|cx| SimpleTextInput::new("https://idp.example.org/realms/neone", false, cx)),
+            client_id: cx.new(|cx| SimpleTextInput::new("neone-client", false, cx)),
+            client_secret: cx.new(|cx| SimpleTextInput::new("Client Secret (optional for PKCE)", true, cx)),
+            scopes: cx.new(|cx| SimpleTextInput::new("openid profile offline_access", false, cx).with_value("openid profile offline_access")),
+            idp_hint: cx.new(|cx| SimpleTextInput::new("SAML Broker IdP Hint (optional, e.g. corp-saml)", false, cx)),
+            proxy_url_input: cx.new(|cx| SimpleTextInput::new("http://127.0.0.1:8088", false, cx).with_value(proxy_default)),
+            custom_ont_name: cx.new(|cx| SimpleTextInput::new("Extension Name (e.g. Internal Cargo Ext)", false, cx)),
+            custom_ont_prefix: cx.new(|cx| SimpleTextInput::new("Prefix (e.g. corp)", false, cx)),
+            custom_ont_ttl: cx.new(|cx| SimpleTextInput::new("Paste Turtle (.ttl) extension ontology...", false, cx)),
+        };
+
+        let first_server_id = config.servers.first().map(|s| s.id);
+        let modal_forms = ModalForms {
+            create_lo_class: "Shipment".to_string(),
+            create_lo_filter: cx.new(|cx| SimpleTextInput::new("Filter Cargo 3.3.0 classes...", false, cx)),
+            create_lo_server_id: first_server_id,
+            event_is_status_update: false,
+            event_name: cx.new(|cx| SimpleTextInput::new("Event Name (e.g. Departed)", false, cx)),
+            event_code: cx.new(|cx| SimpleTextInput::new("Event Code (e.g. DEP, RCF, DLV)", false, cx)),
+            event_time_type: "ACTUAL".to_string(),
+            event_org_uri: cx.new(|cx| SimpleTextInput::new("Recording Organization URI (optional)", false, cx)),
+            event_piece_count: cx.new(|cx| SimpleTextInput::new("Recorded Piece Count (StatusUpdateEvent)", false, cx)),
+            event_tm_ref: cx.new(|cx| SimpleTextInput::new("Transport Movement Ref (e.g. LH400)", false, cx)),
+            action_req_uri_input: cx.new(|cx| SimpleTextInput::new("Paste ActionRequest URI to inspect...", false, cx)),
+            sub_subscriber_uri: cx.new(|cx| SimpleTextInput::new("Subscriber Callback Base URI", false, cx)),
+            sub_topic: cx.new(|cx| SimpleTextInput::new("Topic (LO URI or cargo:Shipment)", false, cx)),
+            sub_topic_type: "LOGISTICS_OBJECT_IDENTIFIER".to_string(),
+            del_partner_uri: cx.new(|cx| SimpleTextInput::new("Partner Organization / Agent URI", false, cx)),
+            del_lo_uri: cx.new(|cx| SimpleTextInput::new("Target Logistics Object URI", false, cx)),
+            del_desc: cx.new(|cx| SimpleTextInput::new("Delegation description", false, cx)),
+            ver_lo_uri: cx.new(|cx| SimpleTextInput::new("Logistics Object URI to verify", false, cx)),
+            ver_desc: cx.new(|cx| SimpleTextInput::new("Verification description / anomaly note", false, cx)),
+            network_json_input: cx.new(|cx| SimpleTextInput::new("Paste nf-*.json network payload to restore...", false, cx)),
+        };
+
+        let ontology = OntologyRegistry::compose(
+            &config.enabled_ontology_versions,
+            &config.custom_ontologies,
+        );
+
+        let mut app = Self {
+            config,
+            ontology,
+            client,
+            search_input,
+            add_node_mode: false,
+            nodes: HashMap::new(),
+            edges: Vec::new(),
+            viewport: CanvasViewport::default(),
+            dragging_node: None,
+            panning_canvas: None,
+            active_modal: ActiveModal::None,
+            server_form,
+            modal_forms,
+            hub: HubState::default(),
+            toast: None,
+        };
+
+        // Restore last canvas if present
+        if let Some(doc) = app.config.last_canvas.clone() {
+            app.load_canvas_document(doc, cx);
+        }
+
+        app
+    }
+
+    pub fn theme(&self) -> Theme {
+        Theme::for_mode(self.config.dark_mode)
+    }
+
+    pub fn persist_config(&mut self) {
+        self.config.last_canvas = Some(crate::state::export_canvas_document(
+            &self.nodes,
+            &self.edges,
+            self.viewport,
+        ));
+        if let Err(e) = neoneplay_storage::save_config(&self.config) {
+            tracing::warn!("Failed saving config: {e}");
+        }
+    }
+
+    pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.toast = Some(ToastMessage {
+            id: Uuid::new_v4(),
+            text: text.into(),
+            is_error,
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.config.dark_mode = !self.config.dark_mode;
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn find_server_for_uri(&self, uri: &str) -> Option<&ServerConfig> {
+        self.config.servers.iter().find(|s| s.matches_uri(uri))
+    }
+
+    /// Add a Logistics Object card to the canvas and fetch it asynchronously.
+    pub fn add_and_fetch_lo(&mut self, uri: String, pos: CanvasPoint, cx: &mut Context<Self>) {
+        if !is_valid_http_url(&uri) {
+            self.show_toast("Please enter a valid http(s) ONE Record URI", true, cx);
+            return;
+        }
+        self.nodes
+            .entry(uri.clone())
+            .or_insert_with(|| LoNodeState::new(uri.clone(), pos));
+        self.hub.selected_lo_uri = Some(uri.clone());
+        self.persist_config();
+        self.fetch_lo(uri, None, cx);
+        cx.notify();
+    }
+
+    pub fn rebuild_ontology(&mut self, cx: &mut Context<Self>) {
+        self.ontology = OntologyRegistry::compose(
+            &self.config.enabled_ontology_versions,
+            &self.config.custom_ontologies,
+        );
+        // Re-flatten open cards against the newly composed ontology!
+        for (uri, node) in self.nodes.iter_mut() {
+            if let Some(ref resp) = node.response {
+                let (rows, links) = flatten_properties(&resp.body, uri, &self.ontology);
+                node.rows = rows;
+                node.links = links;
+            }
+        }
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn toggle_ontology_version(&mut self, ver: OntologyVersion, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .config
+            .enabled_ontology_versions
+            .iter()
+            .position(|v| *v == ver)
+        {
+            if self.config.enabled_ontology_versions.len() > 1 {
+                self.config.enabled_ontology_versions.remove(pos);
+            } else {
+                self.show_toast("At least one ONE Record ontology version must remain active", true, cx);
+                return;
+            }
+        } else {
+            self.config.enabled_ontology_versions.push(ver);
+        }
+        self.rebuild_ontology(cx);
+    }
+
+    pub fn add_custom_ontology(&mut self, cx: &mut Context<Self>) {
+        let name = self.server_form.custom_ont_name.read(cx).text().trim().to_string();
+        let prefix = self.server_form.custom_ont_prefix.read(cx).text().trim().to_string();
+        let ttl = self.server_form.custom_ont_ttl.read(cx).text().trim().to_string();
+        if name.is_empty() || ttl.is_empty() {
+            self.show_toast("Extension Name and Turtle (.ttl) content are required", true, cx);
+            return;
+        }
+        if let Err(e) = OntologyRegistry::parse_turtle_str(&name, &prefix, &ttl) {
+            self.show_toast(format!("Invalid Turtle ontology: {e}"), true, cx);
+            return;
+        }
+        self.config.custom_ontologies.push(CustomOntologySource {
+            id: Uuid::new_v4(),
+            name: name.clone(),
+            namespace_prefix: if prefix.is_empty() { "ext".into() } else { prefix },
+            source_url: None,
+            ttl_content: ttl,
+            enabled: true,
+        });
+        self.server_form.custom_ont_name.update(cx, |i, cx| i.set_value("", cx));
+        self.server_form.custom_ont_prefix.update(cx, |i, cx| i.set_value("", cx));
+        self.server_form.custom_ont_ttl.update(cx, |i, cx| i.set_value("", cx));
+        self.rebuild_ontology(cx);
+        self.show_toast(format!("Added custom ontology '{name}'"), false, cx);
+    }
+
+    pub fn toggle_custom_ontology(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(c) = self.config.custom_ontologies.iter_mut().find(|c| c.id == id) {
+            c.enabled = !c.enabled;
+        }
+        self.rebuild_ontology(cx);
+    }
+
+    pub fn delete_custom_ontology(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.config.custom_ontologies.retain(|c| c.id != id);
+        self.rebuild_ontology(cx);
+        self.show_toast("Custom ontology removed", false, cx);
+    }
+
+    pub fn toggle_live_watch(&mut self, cx: &mut Context<Self>) {
+        self.hub.live_watch_enabled = !self.hub.live_watch_enabled;
+        if self.hub.live_watch_enabled {
+            self.show_toast("Live Watch enabled — polling open objects for changes", false, cx);
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(8))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if !app.hub.live_watch_enabled {
+                                return false;
+                            }
+                            let uris: Vec<String> = app.nodes.keys().cloned().collect();
+                            for u in uris {
+                                app.fetch_lo_with_source(u, None, HistorySource::LiveWatch, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        } else {
+            self.show_toast("Live Watch paused", false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn fetch_lo(&mut self, uri: String, at_timestamp: Option<String>, cx: &mut Context<Self>) {
+        self.fetch_lo_with_source(uri, at_timestamp, HistorySource::ManualReload, cx);
+    }
+
+    pub fn fetch_lo_with_source(
+        &mut self,
+        uri: String,
+        at_timestamp: Option<String>,
+        source: HistorySource,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(node) = self.nodes.get_mut(&uri) {
+            node.loading = true;
+            node.error = None;
+        }
+        cx.notify();
+
+        let client = self.client.clone();
+        let uri_clone = uri.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                client
+                    .get_logistics_object(&uri_clone, false, at_timestamp.as_deref())
+                    .await
+            })
+            .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let mut new_history_entry = None;
+                if let Some(node) = app.nodes.get_mut(&uri) {
+                    node.loading = false;
+                    match res {
+                        Ok(resp) => {
+                            let (rows, links) = flatten_properties(&resp.body, &uri, &app.ontology);
+                            let prev_rev = node.response.as_ref().and_then(|r| r.revision);
+                            let diffs = if !node.rows.is_empty() {
+                                diff_property_rows(&node.rows, &rows)
+                            } else {
+                                Vec::new()
+                            };
+
+                            // Record snapshot if first load or revision/fields changed
+                            if node.snapshots.is_empty() || !diffs.is_empty() || prev_rev != resp.revision {
+                                node.snapshots.insert(
+                                    0,
+                                    LoSnapshot {
+                                        captured_at: Utc::now(),
+                                        revision: resp.revision,
+                                        rows: rows.clone(),
+                                        body: resp.body.clone(),
+                                    },
+                                );
+                                node.snapshots.truncate(25);
+                            }
+
+                            if !diffs.is_empty() {
+                                node.last_diffs = diffs.clone();
+                                new_history_entry = Some(ChangeHistoryEntry {
+                                    id: Uuid::new_v4(),
+                                    timestamp: Utc::now(),
+                                    lo_uri: uri.clone(),
+                                    lo_type: resp
+                                        .type_iri
+                                        .as_deref()
+                                        .and_then(|t| t.rsplit_once('#').map(|(_, s)| s))
+                                        .unwrap_or("LogisticsObject")
+                                        .to_string(),
+                                    from_revision: prev_rev,
+                                    to_revision: resp.revision,
+                                    source,
+                                    actor: None,
+                                    diffs,
+                                });
+                            }
+
+                            if let Some(rev) = resp.revision {
+                                node.selected_revision_input = rev.to_string();
+                            }
+                            node.rows = rows;
+                            node.links = links;
+                            node.response = Some(resp);
+                            node.error = None;
+                        }
+                        Err(e) => {
+                            node.error = Some(e.to_string());
+                        }
+                    }
+                }
+                if let Some(entry) = new_history_entry {
+                    let count = entry.diffs.len();
+                    let lo_type = entry.lo_type.clone();
+                    app.hub.history_feed.insert(0, entry);
+                    app.hub.history_feed.truncate(100);
+                    app.show_toast(
+                        format!("Detected {count} change(s) on {lo_type}"),
+                        false,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn spawn_linked_objects(&mut self, source_uri: &str, cx: &mut Context<Self>) {
+        let Some(node) = self.nodes.get(source_uri) else {
+            return;
+        };
+        let origin = node.position;
+        let links = node.links.clone();
+        let count = links.len() as f32;
+        let offset = -0.5 * (count - 1.0) * 260.0;
+
+        for (idx, link) in links.into_iter().enumerate() {
+            let target_pos = CanvasPoint {
+                x: origin.x + CARD_WIDTH + 180.0,
+                y: origin.y + offset + (idx as f32) * 260.0,
+            };
+            if !self.nodes.contains_key(&link.target_uri) {
+                self.add_and_fetch_lo(link.target_uri.clone(), target_pos, cx);
+            }
+            let edge_id = format!("{source_uri}->{}", link.target_uri);
+            if !self.edges.iter().any(|e| e.id == edge_id) {
+                self.edges.push(CanvasEdge {
+                    id: edge_id,
+                    source: source_uri.to_string(),
+                    target: link.target_uri,
+                    label: Some(link.label),
+                });
+            }
+        }
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn spawn_single_link(
+        &mut self,
+        source_uri: &str,
+        target_uri: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self
+            .nodes
+            .get(source_uri)
+            .map(|n| n.position)
+            .unwrap_or(CanvasPoint { x: 100.0, y: 120.0 });
+        if !self.nodes.contains_key(&target_uri) {
+            self.add_and_fetch_lo(
+                target_uri.clone(),
+                CanvasPoint {
+                    x: origin.x + CARD_WIDTH + 120.0,
+                    y: origin.y,
+                },
+                cx,
+            );
+        }
+        let edge_id = format!("{source_uri}->{target_uri}");
+        if !self.edges.iter().any(|e| e.id == edge_id) {
+            self.edges.push(CanvasEdge {
+                id: edge_id,
+                source: source_uri.to_string(),
+                target: target_uri,
+                label: Some(label),
+            });
+        }
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn remove_node(&mut self, uri: &str, cx: &mut Context<Self>) {
+        self.nodes.remove(uri);
+        self.edges.retain(|e| e.source != uri && e.target != uri);
+        self.hub.selected_nodes.remove(uri);
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn commit_staged_changes(&mut self, uri: String, cx: &mut Context<Self>) {
+        let Some(node) = self.nodes.get(&uri) else {
+            return;
+        };
+        if node.staged_changes.is_empty() {
+            if let Some(n) = self.nodes.get_mut(&uri) {
+                n.in_edit = false;
+            }
+            cx.notify();
+            return;
+        }
+
+        let rev = node
+            .response
+            .as_ref()
+            .and_then(|r| r.latest_revision)
+            .unwrap_or(1);
+        let changes: Vec<_> = node.staged_changes.values().cloned().collect();
+        let payload = build_change_payload(
+            &uri,
+            rev,
+            None,
+            false,
+            &changes,
+            &self.ontology,
+        );
+        let auto_accept = self
+            .find_server_for_uri(&uri)
+            .map(|s| s.auto_accept_own_requests)
+            .unwrap_or(false);
+
+        let client = self.client.clone();
+        let uri_clone = uri.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                let change_req_uri = client.patch_logistics_object(&uri_clone, &payload).await?;
+                if auto_accept {
+                    let _ = client
+                        .update_action_request_status(&change_req_uri, RequestStatus::RequestAccepted)
+                        .await;
+                }
+                Ok::<String, neoneplay_core::ClientError>(change_req_uri)
+            })
+            .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(ar_uri) => {
+                    if let Some(n) = app.nodes.get_mut(&uri) {
+                        n.in_edit = false;
+                        n.staged_changes.clear();
+                    }
+                    app.show_toast(
+                        if auto_accept {
+                            format!("ChangeRequest accepted: {ar_uri}")
+                        } else {
+                            format!("ChangeRequest submitted: {ar_uri} (manage in 1R Hub)")
+                        },
+                        false,
+                        cx,
+                    );
+                    app.inspect_action_request(ar_uri, cx);
+                    app.fetch_lo(uri, None, cx);
+                }
+                Err(e) => app.show_toast(format!("PATCH failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_events_for_lo(&mut self, lo_uri: String, cx: &mut Context<Self>) {
+        self.hub.selected_lo_uri = Some(lo_uri.clone());
+        self.hub.events_loading = true;
+        self.active_modal = ActiveModal::Events {
+            lo_uri: lo_uri.clone(),
+        };
+        cx.notify();
+
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move { client.get_logistics_events(&lo_uri).await }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.hub.events_loading = false;
+                match res {
+                    Ok(evts) => app.hub.events = evts,
+                    Err(e) => app.show_toast(format!("Failed loading events: {e}"), true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_logistics_event(&mut self, lo_uris: Vec<String>, cx: &mut Context<Self>) {
+        if lo_uris.is_empty() {
+            self.show_toast("Select at least one Logistics Object first", true, cx);
+            return;
+        }
+        let input = CreateLogisticsEventInput {
+            is_status_update_event: self.modal_forms.event_is_status_update,
+            event_name: self.modal_forms.event_name.read(cx).text().to_string(),
+            event_code: self.modal_forms.event_code.read(cx).text().to_string(),
+            event_date: Utc::now(),
+            event_time_type: self.modal_forms.event_time_type.clone(),
+            recording_organization_uri: {
+                let s = self.modal_forms.event_org_uri.read(cx).text().trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            },
+            recorded_piece_count: self
+                .modal_forms
+                .event_piece_count
+                .read(cx)
+                .text()
+                .trim()
+                .parse::<i64>()
+                .ok(),
+            transport_movement_ref: {
+                let s = self.modal_forms.event_tm_ref.read(cx).text().trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            },
+        };
+
+        let client = self.client.clone();
+        let first_uri = lo_uris[0].clone();
+        let base_url = self
+            .find_server_for_uri(&first_uri)
+            .map(|s| s.base_url.clone())
+            .unwrap_or_else(|| {
+                first_uri
+                    .split("/logistics-objects")
+                    .next()
+                    .unwrap_or(&first_uri)
+                    .to_string()
+            });
+
+        cx.spawn(async move |this, cx| {
+            let is_bulk = lo_uris.len() > 1;
+            let res = runtime::spawn_io(async move {
+                if is_bulk {
+                    client
+                        .create_bulk_logistics_events(&base_url, &lo_uris, &input)
+                        .await
+                        .map(|_| format!("Bulk event created for {} objects", lo_uris.len()))
+                } else {
+                    client
+                        .create_logistics_event(&first_uri, &input)
+                        .await
+                        .map(|loc| format!("Event created: {loc}"))
+                }
+            })
+            .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(msg) => {
+                    app.show_toast(msg, false, cx);
+                    if let ActiveModal::Events { ref lo_uri } = app.active_modal {
+                        let u = lo_uri.clone();
+                        app.load_events_for_lo(u, cx);
+                    }
+                }
+                Err(e) => app.show_toast(format!("Event creation failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_audit_trail(&mut self, lo_uri: String, cx: &mut Context<Self>) {
+        self.hub.selected_lo_uri = Some(lo_uri.clone());
+        self.hub.audit_loading = true;
+        cx.notify();
+
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                client.get_audit_trail(&lo_uri, None, None, None).await
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| {
+                app.hub.audit_loading = false;
+                match res {
+                    Ok(trail) => {
+                        for ar in &trail.action_requests {
+                            if !app.hub.action_requests.iter().any(|x| x.uri == ar.uri) {
+                                app.hub.action_requests.push(ar.clone());
+                            }
+                        }
+                        app.hub.audit_trail = Some(trail);
+                    }
+                    Err(e) => app.show_toast(format!("Audit trail failed: {e}"), true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn inspect_action_request(&mut self, ar_uri: String, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move { client.get_action_request(&ar_uri).await }).await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(summary) => {
+                    app.hub.action_requests.retain(|x| x.uri != summary.uri);
+                    app.hub.action_requests.insert(0, summary);
+                    cx.notify();
+                }
+                Err(e) => app.show_toast(format!("ActionRequest fetch failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn decide_action_request(
+        &mut self,
+        ar_uri: String,
+        status: Option<RequestStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let ar_clone = ar_uri.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                match status {
+                    Some(st) => client.update_action_request_status(&ar_clone, st).await,
+                    None => client.revoke_action_request(&ar_clone).await,
+                }
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(()) => {
+                    app.show_toast("ActionRequest updated", false, cx);
+                    app.inspect_action_request(ar_uri, cx);
+                }
+                Err(e) => app.show_toast(format!("ActionRequest update failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_server_from_form(&mut self, cx: &mut Context<Self>) {
+        let org_name = self.server_form.org_name.read(cx).text().trim().to_string();
+        let base_url = self
+            .server_form
+            .base_url
+            .read(cx)
+            .text()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if org_name.is_empty() || base_url.is_empty() {
+            self.show_toast("Organization Name and Base URL are required", true, cx);
+            return;
+        }
+
+        // Save global proxy URL too
+        let proxy_text = self.server_form.proxy_url_input.read(cx).text().trim().to_string();
+        self.config.proxy_url = if proxy_text.is_empty() {
+            None
+        } else {
+            Some(proxy_text.clone())
+        };
+        self.client
+            .token_manager()
+            .set_proxy_url(self.config.proxy_url.clone());
+
+        let auth_method = match self.server_form.auth_kind {
+            ServerAuthKind::None => AuthMethod::None,
+            ServerAuthKind::StaticBearer => AuthMethod::StaticBearer,
+            ServerAuthKind::ClientCredentials => AuthMethod::OAuth2ClientCredentials {
+                token_url: self.server_form.token_url.read(cx).text().trim().to_string(),
+                client_id: self.server_form.client_id.read(cx).text().trim().to_string(),
+                scope: self.server_form.scopes.read(cx).text().trim().to_string(),
+                audience: None,
+            },
+            ServerAuthKind::OidcPkceSso => AuthMethod::OidcPkce {
+                issuer_url: self.server_form.issuer_url.read(cx).text().trim().to_string(),
+                authorization_url: None,
+                token_url: {
+                    let t = self.server_form.token_url.read(cx).text().trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                },
+                client_id: self.server_form.client_id.read(cx).text().trim().to_string(),
+                scopes: self.server_form.scopes.read(cx).text().trim().to_string(),
+                idp_hint: {
+                    let h = self.server_form.idp_hint.read(cx).text().trim().to_string();
+                    if h.is_empty() { None } else { Some(h) }
+                },
+                redirect_uri: None,
+            },
+        };
+
+        let id = self.server_form.editing_id.unwrap_or_else(Uuid::new_v4);
+        let server = ServerConfig {
+            id,
+            org_name: org_name.clone(),
+            base_url,
+            color: self.server_form.color.clone(),
+            auth_method,
+            use_proxy: self.server_form.use_proxy,
+            auto_accept_own_requests: self.server_form.auto_accept,
+            server_info: self
+                .config
+                .servers
+                .iter()
+                .find(|s| s.id == id)
+                .and_then(|s| s.server_info.clone()),
+        };
+
+        // Persist secrets separately
+        let mut creds = self.client.token_manager().get_credentials(id);
+        let static_tok = self.server_form.static_token.read(cx).text().trim().to_string();
+        if !static_tok.is_empty() {
+            creds.static_token = Some(static_tok);
+        }
+        let client_sec = self.server_form.client_secret.read(cx).text().trim().to_string();
+        if !client_sec.is_empty() {
+            creds.client_secret = Some(client_sec);
+        }
+        let bundle = SecretBundle::from(&creds);
+        let _ = neoneplay_storage::save_secret(id, &bundle);
+        self.client.token_manager().set_credentials(id, creds);
+        self.client.token_manager().upsert_server(server.clone());
+
+        if let Some(existing) = self.config.servers.iter_mut().find(|s| s.id == id) {
+            *existing = server;
+        } else {
+            self.config.servers.push(server);
+        }
+        if self.modal_forms.create_lo_server_id.is_none() {
+            self.modal_forms.create_lo_server_id = Some(id);
+        }
+
+        self.server_form.editing_id = None;
+        self.persist_config();
+        self.show_toast(format!("Saved server '{org_name}'"), false, cx);
+        cx.notify();
+    }
+
+    pub fn delete_server(&mut self, server_id: Uuid, cx: &mut Context<Self>) {
+        self.config.servers.retain(|s| s.id != server_id);
+        self.client.token_manager().remove_server(server_id);
+        neoneplay_storage::delete_secret(server_id);
+        self.persist_config();
+        self.show_toast("Server removed", false, cx);
+        cx.notify();
+    }
+
+    pub fn discover_server(&mut self, server_id: Uuid, cx: &mut Context<Self>) {
+        let Some(srv) = self.config.servers.iter().find(|s| s.id == server_id).cloned() else {
+            return;
+        };
+        let client = self.client.clone();
+        let base_url = srv.base_url.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move { client.discover_server_info(&base_url).await }).await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(info) => {
+                    let vers = info.supported_api_versions.join(", ");
+                    if let Some(s) = app.config.servers.iter_mut().find(|s| s.id == server_id) {
+                        s.server_info = Some(info);
+                        app.client.token_manager().upsert_server(s.clone());
+                    }
+                    app.persist_config();
+                    app.show_toast(format!("Connected! API versions: {vers}"), false, cx);
+                }
+                Err(e) => app.show_toast(format!("Discovery failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_sso_login(&mut self, server_id: Uuid, cx: &mut Context<Self>) {
+        let Some(srv) = self.config.servers.iter().find(|s| s.id == server_id).cloned() else {
+            return;
+        };
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let tm = self.client.token_manager().clone();
+            let method = srv.auth_method.clone();
+            let use_proxy = srv.use_proxy;
+            self.show_toast("Opening browser for OIDC / SAML SSO login...", false, cx);
+            cx.spawn(async move |this, cx| {
+                let res = runtime::spawn_io(async move {
+                    tm.interactive_oidc_login_native(server_id, &method, use_proxy)
+                        .await
+                })
+                .await;
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(_state) => {
+                        let creds = app.client.token_manager().get_credentials(server_id);
+                        let _ = neoneplay_storage::save_secret(server_id, &SecretBundle::from(&creds));
+                        app.show_toast("SSO login succeeded! Token cached & auto-renewal active.", false, cx);
+                    }
+                    Err(e) => app.show_toast(format!("SSO login failed: {e}"), true, cx),
+                });
+            })
+            .detach();
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let tm = self.client.token_manager().clone();
+            let method = srv.auth_method.clone();
+            let use_proxy = srv.use_proxy;
+            let redirect_uri = web_sys::window()
+                .and_then(|w| w.location().href().ok())
+                .unwrap_or_default();
+            cx.spawn(async move |this, cx| {
+                let res = runtime::spawn_io(async move {
+                    tm.build_oidc_authorize_url(&method, &redirect_uri, use_proxy)
+                        .await
+                })
+                .await;
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok((url, _pkce, _token_ep)) => {
+                        if let Some(w) = web_sys::window() {
+                            let _ = w.open_with_url(url.as_str());
+                        }
+                        app.show_toast("Opened OIDC/SAML login tab", false, cx);
+                    }
+                    Err(e) => app.show_toast(format!("OIDC init failed: {e}"), true, cx),
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn submit_create_lo(&mut self, cx: &mut Context<Self>) {
+        let Some(server_id) = self.modal_forms.create_lo_server_id else {
+            self.show_toast("Please add and select a server first", true, cx);
+            return;
+        };
+        let Some(srv) = self.config.servers.iter().find(|s| s.id == server_id).cloned() else {
+            return;
+        };
+        let class_name = self.modal_forms.create_lo_class.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                client
+                    .create_logistics_object(&srv.base_url, &class_name, None)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(uri) => {
+                    app.active_modal = ActiveModal::None;
+                    app.show_toast(format!("Created {uri}"), false, cx);
+                    let pos = CanvasPoint {
+                        x: 160.0 + (app.nodes.len() as f32) * 40.0,
+                        y: 140.0 + (app.nodes.len() as f32) * 30.0,
+                    };
+                    app.add_and_fetch_lo(uri, pos, cx);
+                }
+                Err(e) => app.show_toast(format!("Create LO failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_subscription(&mut self, cx: &mut Context<Self>) {
+        let topic = self.modal_forms.sub_topic.read(cx).text().trim().to_string();
+        let subscriber = self
+            .modal_forms
+            .sub_subscriber_uri
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let Some(srv) = self.config.servers.first().cloned() else {
+            self.show_toast("Configure a server first", true, cx);
+            return;
+        };
+        let input = CreateSubscriptionInput {
+            subscriber_uri: subscriber,
+            topic_type: self.modal_forms.sub_topic_type.clone(),
+            topic,
+            description: Some("Created via NE:ONE Play".into()),
+            include_subscription_event_types: vec![
+                "LOGISTICS_OBJECT_UPDATED".into(),
+                "LOGISTICS_EVENT_RECEIVED".into(),
+            ],
+            send_logistics_object_body: true,
+            notify_request_status_change: true,
+        };
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                client.create_subscription(&srv.base_url, &input).await
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(loc) => {
+                    app.show_toast(format!("SubscriptionRequest created: {loc}"), false, cx);
+                    app.inspect_action_request(loc, cx);
+                }
+                Err(e) => app.show_toast(format!("Subscription failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_access_delegation(&mut self, cx: &mut Context<Self>) {
+        let lo_uri = self.modal_forms.del_lo_uri.read(cx).text().trim().to_string();
+        let partner = self.modal_forms.del_partner_uri.read(cx).text().trim().to_string();
+        let desc = self.modal_forms.del_desc.read(cx).text().trim().to_string();
+        let Some(srv) = self
+            .find_server_for_uri(&lo_uri)
+            .or_else(|| self.config.servers.first())
+            .cloned()
+        else {
+            self.show_toast("Configure a server first", true, cx);
+            return;
+        };
+        let input = CreateAccessDelegationInput {
+            logistics_object_uris: vec![lo_uri],
+            is_requested_for_uri: partner,
+            permissions: vec![
+                "GET_LOGISTICS_OBJECT".into(),
+                "GET_LOGISTICS_EVENT".into(),
+                "PATCH_LOGISTICS_OBJECT".into(),
+                "POST_LOGISTICS_EVENT".into(),
+            ],
+            description: if desc.is_empty() { None } else { Some(desc) },
+            notify_request_status_change: true,
+        };
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                client.create_access_delegation(&srv.base_url, &input).await
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(loc) => {
+                    app.hub.last_delegation_uri = Some(loc.clone());
+                    app.show_toast(format!("AccessDelegation created: {loc}"), false, cx);
+                    app.inspect_action_request(loc, cx);
+                }
+                Err(e) => app.show_toast(format!("AccessDelegation failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_verification(&mut self, cx: &mut Context<Self>) {
+        let lo_uri = self.modal_forms.ver_lo_uri.read(cx).text().trim().to_string();
+        let desc = self.modal_forms.ver_desc.read(cx).text().trim().to_string();
+        let rev = self
+            .nodes
+            .get(&lo_uri)
+            .and_then(|n| n.response.as_ref())
+            .and_then(|r| r.latest_revision)
+            .unwrap_or(1);
+        let Some(srv) = self
+            .find_server_for_uri(&lo_uri)
+            .or_else(|| self.config.servers.first())
+            .cloned()
+        else {
+            self.show_toast("Configure a server first", true, cx);
+            return;
+        };
+        let input = CreateVerificationInput {
+            logistics_object_uri: lo_uri,
+            revision: rev,
+            description: if desc.is_empty() { None } else { Some(desc) },
+            notify_request_status_change: true,
+        };
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime::spawn_io(async move {
+                client
+                    .create_verification_request(&srv.base_url, &input)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(loc) => {
+                    app.hub.last_verification_uri = Some(loc.clone());
+                    app.show_toast(format!("VerificationRequest created: {loc}"), false, cx);
+                    app.inspect_action_request(loc, cx);
+                }
+                Err(e) => app.show_toast(format!("Verification failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_canvas_document(&mut self, doc: CanvasDocument, cx: &mut Context<Self>) {
+        self.nodes.clear();
+        self.edges = doc.edges;
+        self.viewport = doc.viewport;
+        for node in doc.nodes {
+            let uri = if node.data.uri.is_empty() {
+                node.id
+            } else {
+                node.data.uri
+            };
+            self.nodes
+                .insert(uri.clone(), LoNodeState::new(uri.clone(), node.position));
+            self.fetch_lo(uri, None, cx);
+        }
+        cx.notify();
+    }
+}
+
+impl Render for NeonePlayApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+
+        div()
+            .relative()
+            .size_full()
+            .bg(theme.canvas_bg)
+            .text_color(theme.text_primary)
+            .overflow_hidden()
+            // Full-screen interactive Canvas layer (z-0)
+            .child(self.render_canvas(window, cx))
+            // Floating Top Header bar (z-10)
+            .child(self.render_header(window, cx))
+            // Active Modal overlay (z-20)
+            .when(self.active_modal != ActiveModal::None, |el| {
+                el.child(self.render_active_modal(window, cx))
+            })
+            // Toast notification banner
+            .when_some(self.toast.clone(), |el, toast| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_4()
+                        .right_4()
+                        .max_w(px(420.0))
+                        .px_4()
+                        .py_2p5()
+                        .rounded_2xl()
+                        .shadow_lg()
+                        .bg(if toast.is_error {
+                            theme.danger
+                        } else {
+                            theme.accent_hover
+                        })
+                        .text_color(rgb(0xffffff))
+                        .text_sm()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().flex_1().child(toast.text))
+                        .child(
+                            div()
+                                .id("dismiss-toast")
+                                .cursor_pointer()
+                                .px_1p5()
+                                .rounded_full()
+                                .hover(|s| s.bg(gpui::rgba(0xffffff33)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toast = None;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
+    }
+}
+
+/// Entry helper used by both native desktop and WASM web binaries.
+pub fn open_main_window(cx: &mut App) {
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(1400.0), px(900.0)), cx);
+    cx.open_window(
+        gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("NE:ONE Play — ONE Record 2026-07".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |_, cx| cx.new(NeonePlayApp::new),
+    )
+    .detach_and_log_err(cx);
+    cx.activate(true);
+}

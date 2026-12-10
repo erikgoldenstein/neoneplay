@@ -1,3 +1,18 @@
-.next
-node_modules
-src\components\Header\Buttons\Settings.js
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Trunk / WebAssembly
+/dist/
+crates/neoneplay-web/dist/
+
+# Nix
+result
+result-*
+.direnv/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp

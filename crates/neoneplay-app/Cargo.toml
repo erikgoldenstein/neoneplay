@@ -1,0 +1,25 @@
+[package]
+name = "neoneplay-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "neoneplay"
+path = "src/main.rs"
+
+[dependencies]
+neoneplay-ui.workspace = true
+gpui.workspace = true
+gpui_platform = { workspace = true, default-features = false }
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, default-features = false, features = ["wayland", "x11"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen.workspace = true
+console_error_panic_hook.workspace = true

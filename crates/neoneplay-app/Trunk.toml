@@ -1,0 +1,17 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+open = false
+
+# Proxy /proxy requests to neoneplay-proxy during local dev
+[[proxy]]
+backend = "http://127.0.0.1:8088/proxy"
+rewrite = "/proxy"
+
+[serve.headers]
+"Cross-Origin-Opener-Policy" = "same-origin"
+"Cross-Origin-Embedder-Policy" = "require-corp"

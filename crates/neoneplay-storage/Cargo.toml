@@ -1,0 +1,22 @@
+[package]
+name = "neoneplay-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+neoneplay-ontology.workspace = true
+neoneplay-auth.workspace = true
+neoneplay-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+directories.workspace = true
+keyring.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-sys.workspace = true

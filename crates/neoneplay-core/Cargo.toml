@@ -1,0 +1,25 @@
+[package]
+name = "neoneplay-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+neoneplay-ontology.workspace = true
+neoneplay-auth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls"] }
+
+[dev-dependencies]
+wiremock.workspace = true
+tokio.workspace = true
