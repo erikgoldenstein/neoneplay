@@ -83,6 +83,7 @@ impl NeonePlayApp {
                     .bg(theme.modal_bg)
                     .border_1()
                     .border_color(theme.card_border)
+                    .border_t_1()
                     .shadow_lg()
                     .flex()
                     .flex_col()
@@ -187,7 +188,7 @@ impl NeonePlayApp {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
             // Saved Connections Card
             .child(
                 card(theme)
@@ -321,7 +322,7 @@ impl NeonePlayApp {
                                                         format!("sso-{sid}").into(),
                                                     ),
                                                     "SSO Login",
-                                                    ButtonVariant::Primary,
+                                                    ButtonVariant::Chip { active: true },
                                                     theme,
                                                     cx.listener(move |this, _, _, cx| {
                                                         this.trigger_sso_login(sid, cx);
@@ -627,11 +628,7 @@ impl NeonePlayApp {
                             button(
                                 gpui::ElementId::Name(format!("cls-{name}").into()),
                                 name.clone(),
-                                if active {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Outline
-                                },
+                                ButtonVariant::Chip { active },
                                 theme,
                                 cx.listener(move |this, _, _, cx| {
                                     this.modal_forms.create_lo_class = name.clone();
@@ -665,11 +662,7 @@ impl NeonePlayApp {
                         button(
                             gpui::ElementId::Name(format!("csrv-{sid}").into()),
                             s.org_name,
-                            if active {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Outline
-                            },
+                            ButtonVariant::Chip { active },
                             theme,
                             cx.listener(move |this, _, _, cx| {
                                 this.modal_forms.create_lo_server_id = Some(sid);
@@ -1489,11 +1482,7 @@ impl NeonePlayApp {
                                     } else {
                                         ver.label().to_string()
                                     },
-                                    if enabled {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Outline
-                                    },
+                                    ButtonVariant::Chip { active: enabled },
                                     theme,
                                     cx.listener(move |this, _, _, cx| {
                                         this.toggle_ontology_version(ver, cx);

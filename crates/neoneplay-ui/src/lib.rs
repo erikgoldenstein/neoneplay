@@ -126,6 +126,7 @@ pub struct NeonePlayApp {
 impl NeonePlayApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let config = neoneplay_storage::load_config().unwrap_or_default();
+        text_input::set_input_dark_mode(config.dark_mode);
         let token_mgr = TokenManager::new(config.proxy_url.clone());
 
         for srv in &config.servers {
@@ -248,6 +249,7 @@ impl NeonePlayApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.config.dark_mode = !self.config.dark_mode;
+        text_input::set_input_dark_mode(self.config.dark_mode);
         self.persist_config();
         cx.notify();
     }
@@ -1219,7 +1221,13 @@ impl Render for NeonePlayApp {
                                 .cursor_pointer()
                                 .px_1p5()
                                 .rounded_full()
-                                .hover(|s| s.bg(gpui::rgba(0xffffff33)))
+                                .hover(|s| {
+                                    s.bg(if toast.is_error {
+                                        theme.danger_soft
+                                    } else {
+                                        theme.accent_hover
+                                    })
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toast = None;
                                     cx.notify();

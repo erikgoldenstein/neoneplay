@@ -5,7 +5,11 @@ use gpui::{
 
 use crate::theme::{Theme, transition_200ms};
 
-/// shadcn/ui Button variants adapted to NE:ONE Play's Slate + Violet theme.
+/// Refactoring UI ranked action variants (§2.8):
+/// - `Primary`: strictly ONE per screen/tab (solid brand accent).
+/// - `Secondary` / `Outline`: supporting actions (e.g. Discover, SSO Login, Cancel).
+/// - `Destructive`: de-emphasized subtle rose text/outline (§2.8.1) so row-level deletes never shout louder than the primary action.
+/// - `Chip { active }`: selectable option chips (class pickers, ontology versions) that never compete with the primary CTA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
     Primary,
@@ -14,6 +18,7 @@ pub enum ButtonVariant {
     Destructive,
     Success,
     Ghost,
+    Chip { active: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,36 +32,34 @@ pub enum BadgeVariant {
     Outline,
 }
 
-/// Crisp shadcn/ui Card container (`rounded-xl border bg-card shadow-sm`).
+/// Clean shadcn/ui Card container inside dialogs: crisp surface + 1px hairline border,
+/// NO redundant inner shadow (§8.5.1) and generous padding obeying Law 5 (§3.6).
 pub fn card(theme: Theme) -> Div {
     div()
         .w_full()
-        .p_4()
+        .p_5()
         .rounded_xl()
         .bg(theme.card_bg)
         .border_1()
         .border_color(theme.card_border)
-        .shadow_sm()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_4()
 }
 
-/// Muted inner surface (`rounded-lg bg-muted/60 border`).
+/// Muted inner row/group container: uses background contrast WITHOUT redundant borders (§8.5.2).
 pub fn muted_box(theme: Theme) -> Div {
     div()
         .w_full()
         .p_3()
         .rounded_lg()
         .bg(theme.pill_bg)
-        .border_1()
-        .border_color(theme.card_border)
         .flex()
         .flex_col()
         .gap_2()
 }
 
-/// shadcn/ui Section Header: title + muted subtitle.
+/// Section Header: semibold title + muted subtitle constrained to ~65ch measure (§4.3).
 pub fn section_header(
     theme: Theme,
     title: impl Into<SharedString>,
@@ -65,7 +68,7 @@ pub fn section_header(
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
                 .text_sm()
@@ -75,13 +78,14 @@ pub fn section_header(
         )
         .child(
             div()
+                .max_w(px(520.0))
                 .text_xs()
                 .text_color(theme.text_muted)
                 .child(description.into()),
         )
 }
 
-/// shadcn/ui Form Field wrapper: label above input.
+/// Form Field wrapper: tight `gap_1` (4px) between label & input so outer > inner (§3.6).
 pub fn field(
     theme: Theme,
     label: impl Into<SharedString>,
@@ -101,7 +105,7 @@ pub fn field(
         .child(input)
 }
 
-/// shadcn/ui Button primitive.
+/// Ranked shadcn/ui Button primitive (§2.8 & §2.8.1).
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -110,12 +114,7 @@ pub fn button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let (bg, hover_bg, text, border): (Rgba, Rgba, Rgba, Rgba) = match variant {
-        ButtonVariant::Primary => (
-            theme.accent_hover,
-            theme.accent,
-            rgb(0xffffff),
-            theme.accent_hover,
-        ),
+        ButtonVariant::Primary => (theme.accent, theme.accent_hover, rgb(0xffffff), theme.accent),
         ButtonVariant::Secondary => (
             theme.pill_bg,
             theme.card_border,
@@ -128,17 +127,18 @@ pub fn button(
             theme.text_primary,
             theme.card_border,
         ),
+        // §2.8.1: Destructive actions are de-emphasized (subtle outline/tint), never loud primary blocks
         ButtonVariant::Destructive => (
+            theme.danger_soft,
             theme.danger,
-            rgb(0xdc2626),
-            rgb(0xffffff),
-            theme.danger,
+            theme.danger_text,
+            theme.danger_soft,
         ),
         ButtonVariant::Success => (
+            theme.success_soft,
             theme.success,
-            rgb(0x16a34a),
-            rgb(0xffffff),
-            theme.success,
+            theme.success_text,
+            theme.success_soft,
         ),
         ButtonVariant::Ghost => (
             rgba(0x00000000),
@@ -146,6 +146,23 @@ pub fn button(
             theme.text_secondary,
             rgba(0x00000000),
         ),
+        ButtonVariant::Chip { active: true } => (
+            theme.accent_soft,
+            theme.accent_soft,
+            theme.accent_text,
+            theme.accent_border,
+        ),
+        ButtonVariant::Chip { active: false } => (
+            theme.card_bg,
+            theme.pill_bg,
+            theme.text_secondary,
+            theme.card_border,
+        ),
+    };
+
+    let hover_text = match variant {
+        ButtonVariant::Destructive | ButtonVariant::Success => rgb(0xffffff),
+        _ => text,
     };
 
     div()
@@ -155,7 +172,7 @@ pub fn button(
         .py_1p5()
         .rounded_lg()
         .bg(bg)
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
         .border_1()
         .border_color(border)
         .text_xs()
@@ -169,7 +186,7 @@ pub fn button(
         .child(label.into())
 }
 
-/// shadcn/ui Badge primitive.
+/// WCAG AA+ semantic Badge primitive (§5.6 — dedicated high-contrast text per mode).
 pub fn badge(
     label: impl Into<SharedString>,
     variant: BadgeVariant,
@@ -178,18 +195,10 @@ pub fn badge(
     let (bg, text, border) = match variant {
         BadgeVariant::Default => (theme.text_primary, theme.card_bg, theme.text_primary),
         BadgeVariant::Secondary => (theme.pill_bg, theme.text_secondary, theme.card_border),
-        BadgeVariant::Accent => (
-            if theme.dark {
-                rgba(0x8b5cf633)
-            } else {
-                rgba(0x7c3aed1a)
-            },
-            theme.accent_hover,
-            rgba(0x8b5cf655),
-        ),
-        BadgeVariant::Success => (rgba(0x22c55e22), theme.success, rgba(0x22c55e55)),
-        BadgeVariant::Warning => (rgba(0xf59e0b22), theme.warning, rgba(0xf59e0b55)),
-        BadgeVariant::Destructive => (rgba(0xef444422), theme.danger, rgba(0xef444455)),
+        BadgeVariant::Accent => (theme.accent_soft, theme.accent_text, theme.accent_border),
+        BadgeVariant::Success => (theme.success_soft, theme.success_text, theme.success_soft),
+        BadgeVariant::Warning => (theme.warning_soft, theme.warning_text, theme.warning_soft),
+        BadgeVariant::Destructive => (theme.danger_soft, theme.danger_text, theme.danger_soft),
         BadgeVariant::Outline => (rgba(0x00000000), theme.text_secondary, theme.card_border),
     };
 
@@ -207,7 +216,7 @@ pub fn badge(
         .child(label.into())
 }
 
-/// shadcn/ui Toggle Switch row (`Label` + smooth 200ms pill switch).
+/// Toggle Switch row (`Label` + smooth 200ms pill switch).
 pub fn switch_row(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -262,21 +271,19 @@ pub fn switch_row(
         )
 }
 
-/// shadcn/ui Segmented TabsList container.
+/// Segmented TabsList container (muted well, no redundant border).
 pub fn tabs_list(theme: Theme, children: Vec<AnyElement>) -> Div {
     div()
         .p_1()
         .rounded_lg()
         .bg(theme.pill_bg)
-        .border_1()
-        .border_color(theme.card_border)
         .flex()
         .items_center()
         .gap_1()
         .children(children)
 }
 
-/// shadcn/ui TabsTrigger button inside a `tabs_list`.
+/// TabsTrigger button inside a `tabs_list`.
 pub fn tab_trigger(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -295,11 +302,7 @@ pub fn tab_trigger(
         } else {
             rgba(0x00000000)
         })
-        .when(active, |el| {
-            el.shadow_sm()
-                .border_1()
-                .border_color(theme.card_border)
-        })
+        .when(active, |el| el.shadow_sm())
         .text_xs()
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD
@@ -317,12 +320,12 @@ pub fn tab_trigger(
         .into_any_element()
 }
 
-/// shadcn/ui Separator line.
+/// Hairline separator.
 pub fn separator(theme: Theme) -> Div {
     div().w_full().h(px(1.0)).bg(theme.card_border)
 }
 
-/// Clean empty-state callout box.
+/// Clean empty-state callout box (§8.4) with constrained measure (§4.3).
 pub fn empty_state(
     theme: Theme,
     title: impl Into<SharedString>,
@@ -333,8 +336,6 @@ pub fn empty_state(
         .py_6()
         .px_4()
         .rounded_lg()
-        .border_1()
-        .border_color(theme.card_border)
         .bg(theme.pill_bg)
         .flex()
         .flex_col()
@@ -350,6 +351,7 @@ pub fn empty_state(
         )
         .child(
             div()
+                .max_w(px(420.0))
                 .text_xs()
                 .text_color(theme.text_muted)
                 .child(subtitle.into()),

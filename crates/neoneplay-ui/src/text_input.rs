@@ -1,9 +1,19 @@
 use gpui::{
-    Context, FocusHandle, Focusable, KeyDownEvent, Render, Rgba, SharedString, Window, div,
-    prelude::*,
+    Context, FocusHandle, Focusable, KeyDownEvent, Render, SharedString, Window, div, prelude::*,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Lightweight, cross-platform (native + WASM) single-line GPUI text input.
+use crate::theme::Theme;
+
+/// Global dark-mode flag synchronized by `NeonePlayApp` so `SimpleTextInput` always renders
+/// with WCAG-compliant Light or Dark theme tokens without needing manual prop threading.
+static GLOBAL_DARK_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_input_dark_mode(dark: bool) {
+    GLOBAL_DARK_MODE.store(dark, Ordering::Relaxed);
+}
+
+/// Lightweight, cross-platform (native + WASM) single-line GPUI text input styled per shadcn/ui.
 pub struct SimpleTextInput {
     pub value: String,
     pub placeholder: SharedString,
@@ -108,17 +118,17 @@ impl SimpleTextInput {
             self.on_change = Some(cb);
         }
     }
+}
 
-    pub fn render_styled(
-        &self,
-        bg: Rgba,
-        border: Rgba,
-        focused_border: Rgba,
-        text_color: Rgba,
-        placeholder_color: Rgba,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+impl Focusable for SimpleTextInput {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SimpleTextInput {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_mode(GLOBAL_DARK_MODE.load(Ordering::Relaxed));
         let is_focused = self.focus_handle.is_focused(window);
         let display: SharedString = if self.value.is_empty() {
             self.placeholder.clone()
@@ -140,15 +150,19 @@ impl SimpleTextInput {
             .w_full()
             .px_3()
             .py_1p5()
-            .rounded_xl()
-            .bg(bg)
+            .rounded_lg()
+            .bg(theme.input_bg)
             .border_1()
-            .border_color(if is_focused { focused_border } else { border })
-            .text_sm()
-            .text_color(if self.value.is_empty() {
-                placeholder_color
+            .border_color(if is_focused {
+                theme.accent
             } else {
-                text_color
+                theme.input_border
+            })
+            .text_xs()
+            .text_color(if self.value.is_empty() {
+                theme.text_muted
+            } else {
+                theme.text_primary
             })
             .cursor_text()
             .overflow_hidden()
@@ -158,25 +172,5 @@ impl SimpleTextInput {
             } else {
                 display.to_string()
             })
-    }
-}
-
-impl Focusable for SimpleTextInput {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for SimpleTextInput {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_styled(
-            gpui::rgb(0xffffff),
-            gpui::rgb(0x94a3b8),
-            gpui::rgb(0x8b5cf6),
-            gpui::rgb(0x1e293b),
-            gpui::rgb(0x94a3b8),
-            window,
-            cx,
-        )
     }
 }
