@@ -3435,6 +3435,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "neoneplay-mock-server"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "neoneplay-ontology"
 version = "0.2.0"
 dependencies = [

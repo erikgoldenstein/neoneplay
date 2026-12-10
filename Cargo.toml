@@ -6,6 +6,7 @@ members = [
     "crates/neoneplay-core",
     "crates/neoneplay-storage",
     "crates/neoneplay-proxy",
+    "crates/neoneplay-mock-server",
     "crates/neoneplay-ui",
     "crates/neoneplay-app",
 ]
