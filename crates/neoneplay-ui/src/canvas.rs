@@ -10,20 +10,25 @@ use neoneplay_core::{
 use crate::NeonePlayApp;
 use crate::state::{
     CARD_WIDTH, ExpansionState, HistoryViewMode, LoNodeState, MenuTab,
-    compute_floating_edge_anchors,
+    compute_floating_edge_anchors, is_rect_in_viewport,
 };
 use crate::theme::{parse_hex_color, transition_200ms};
 
 impl NeonePlayApp {
     /// Full-viewport infinite dotted canvas with GPU-rendered floating bezier edges,
     /// `LOCard` nodes, zoom controls, and MiniMap (1-to-1 with `Canvas.js` + `LOCard.js`).
-    pub fn render_canvas(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_canvas(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let viewport = self.viewport;
+        let vp_size = window.viewport_size();
+        let vw: f32 = vp_size.width.into();
+        let vh: f32 = vp_size.height.into();
+        const CULL_MARGIN: f32 = 80.0;
+
         let search_filter = self.search_input.read(cx).text().trim().to_lowercase();
         let filter_active = !search_filter.is_empty() && !is_valid_http_url(&search_filter);
 
-        // Precompute floating edge geometry for the GPU paint canvas
+        // Precompute floating edge geometry — culled to only edges intersecting the viewport!
         let edge_draw_list: Vec<_> = self
             .edges
             .iter()
@@ -38,22 +43,77 @@ impl NeonePlayApp {
                     CARD_WIDTH,
                     dst.expansion.card_height(),
                 );
-                Some((
-                    anchors,
-                    edge.label.clone().unwrap_or_default(),
-                ))
+                let sx = anchors.sx * viewport.zoom + viewport.x;
+                let sy = anchors.sy * viewport.zoom + viewport.y;
+                let tx = anchors.tx * viewport.zoom + viewport.x;
+                let ty = anchors.ty * viewport.zoom + viewport.y;
+                let min_x = sx.min(tx);
+                let min_y = sy.min(ty);
+                let w = (sx - tx).abs();
+                let h = (sy - ty).abs();
+                if !is_rect_in_viewport(min_x, min_y, w, h, vw, vh, CULL_MARGIN) {
+                    return None;
+                }
+                Some((anchors, edge.label.clone().unwrap_or_default()))
             })
             .collect();
 
         let edge_stroke = theme.edge_stroke;
         let dot_color = theme.dot_color;
 
+        // Viewport-culled visible edge label pills
+        let visible_edge_labels: Vec<_> = edge_draw_list
+            .iter()
+            .filter_map(|(anchors, label)| {
+                if label.is_empty() {
+                    return None;
+                }
+                let mx = ((anchors.sx + anchors.tx) * 0.5) * viewport.zoom + viewport.x;
+                let my = ((anchors.sy + anchors.ty) * 0.5) * viewport.zoom + viewport.y - 12.0;
+                if !is_rect_in_viewport(mx - 40.0, my, 80.0, 24.0, vw, vh, CULL_MARGIN) {
+                    return None;
+                }
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(mx - 40.0))
+                        .top(px(my))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme.edge_label_bg)
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .child(label.clone()),
+                )
+            })
+            .collect();
+
+        // Viewport-culled LOCard nodes (only build & render cards inside the visible viewport!)
         let mut node_uris: Vec<String> = self.nodes.keys().cloned().collect();
         node_uris.sort();
+        let is_empty_canvas = node_uris.is_empty();
+        let dragging_uri = self.dragging_node.as_ref().map(|(u, _, _)| u.as_str());
         let card_elements: Vec<_> = node_uris
             .iter()
             .filter_map(|uri| {
                 let node = self.nodes.get(uri)?;
+                let sx = node.position.x * viewport.zoom + viewport.x;
+                let sy = node.position.y * viewport.zoom + viewport.y;
+                let is_dragging = dragging_uri == Some(uri.as_str());
+                if !is_dragging
+                    && !is_rect_in_viewport(
+                        sx,
+                        sy,
+                        CARD_WIDTH + 24.0,
+                        node.expansion.card_height(),
+                        vw,
+                        vh,
+                        CULL_MARGIN,
+                    )
+                {
+                    return None;
+                }
                 let highlighted = filter_active
                     && (node.uri.to_lowercase().contains(&search_filter)
                         || node.type_short_name().to_lowercase().contains(&search_filter)
@@ -64,7 +124,6 @@ impl NeonePlayApp {
                 Some(self.render_lo_card(node, highlighted, cx).into_any_element())
             })
             .collect();
-        let is_empty_canvas = card_elements.is_empty();
         let modal_open = self.active_menu.is_some() || self.closing_menu.is_some();
 
         div()
@@ -201,35 +260,8 @@ impl NeonePlayApp {
                 .inset_0()
                 .size_full(),
             )
-            // Layer 2: Floating edge label pills
-            .children(self.edges.iter().filter_map(|edge| {
-                let label = edge.label.as_deref().filter(|l| !l.is_empty())?;
-                let src = self.nodes.get(&edge.source)?;
-                let dst = self.nodes.get(&edge.target)?;
-                let anchors = compute_floating_edge_anchors(
-                    src.position,
-                    CARD_WIDTH,
-                    src.expansion.card_height(),
-                    dst.position,
-                    CARD_WIDTH,
-                    dst.expansion.card_height(),
-                );
-                let mx = ((anchors.sx + anchors.tx) * 0.5) * viewport.zoom + viewport.x;
-                let my = ((anchors.sy + anchors.ty) * 0.5) * viewport.zoom + viewport.y - 12.0;
-                Some(
-                    div()
-                        .absolute()
-                        .left(px(mx - 40.0))
-                        .top(px(my))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(theme.edge_label_bg)
-                        .text_xs()
-                        .text_color(rgb(0xffffff))
-                        .child(label.to_string()),
-                )
-            }))
+            // Layer 2: Viewport-culled floating edge label pills
+            .children(visible_edge_labels)
             // Layer 3: Empty-state welcome hint when no cards are on canvas
             .when(is_empty_canvas, |el| {
                 el.child(

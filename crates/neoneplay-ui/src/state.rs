@@ -177,6 +177,23 @@ impl LoNodeState {
     }
 }
 
+/// Returns true if a screen-space rectangle `(x, y, w, h)` intersects the visible viewport
+/// `(0..viewport_w, 0..viewport_h)` expanded by `margin` pixels.
+pub fn is_rect_in_viewport(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    margin: f32,
+) -> bool {
+    x + w >= -margin
+        && x <= viewport_w + margin
+        && y + h >= -margin
+        && y <= viewport_h + margin
+}
+
 /// Geometry helper (ported 1-to-1 from ReactFlow `getEdgeParams` in `src/components/Canvas/Edge/utils.js`)
 /// calculating floating intersection points on source & target card boundaries.
 #[derive(Debug, Clone, Copy)]
@@ -294,5 +311,14 @@ mod tests {
         assert!((a.sy - 56.0).abs() < 0.5);
         assert!((a.tx - 700.0).abs() < 0.5);
         assert!((a.ty - 56.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn viewport_culling_rejects_offscreen_rects() {
+        assert!(is_rect_in_viewport(100.0, 100.0, 350.0, 112.0, 1400.0, 900.0, 80.0));
+        assert!(is_rect_in_viewport(-300.0, 100.0, 350.0, 112.0, 1400.0, 900.0, 80.0));
+        assert!(!is_rect_in_viewport(-500.0, 100.0, 350.0, 112.0, 1400.0, 900.0, 80.0));
+        assert!(!is_rect_in_viewport(1600.0, 100.0, 350.0, 112.0, 1400.0, 900.0, 80.0));
+        assert!(!is_rect_in_viewport(100.0, 1100.0, 350.0, 112.0, 1400.0, 900.0, 80.0));
     }
 }
