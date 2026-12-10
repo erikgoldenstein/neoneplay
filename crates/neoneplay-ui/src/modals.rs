@@ -1,6 +1,6 @@
 use gpui::{
-    ClipboardItem, Context, InteractiveElement, ParentElement, Styled, Window, div, prelude::*, px,
-    rgba,
+    AnimationExt, ClipboardItem, Context, InteractiveElement, ParentElement, Styled, Window, div,
+    prelude::*, px, rgba,
 };
 use neoneplay_auth::AuthMethod;
 use neoneplay_core::{CanvasDocument, FieldDiffKind, RequestStatus};
@@ -11,11 +11,11 @@ use crate::shadcn::{
     section_header, separator, switch_row, tab_trigger, tabs_list,
 };
 use crate::state::{HistoryViewMode, MenuTab, WorkflowSubTab, export_canvas_document};
-use crate::theme::parse_hex_color;
+use crate::theme::{parse_hex_color, transition_200ms};
 use crate::{NeonePlayApp, ServerAuthKind};
 
 const PRESET_COLORS: &[&str] = &[
-    "#DD7373", "#EAD94C", "#51A3A3", "#8B5CF6", "#3B82F6", "#10B981", "#F97316", "#EC4899",
+    "#E11D48", "#F59E0B", "#14B8A6", "#8B5CF6", "#3B82F6", "#10B981", "#F97316", "#EC4899",
 ];
 
 impl NeonePlayApp {
@@ -66,19 +66,19 @@ impl NeonePlayApp {
             MenuTab::Workspace => self.render_tab_workspace(window, cx).into_any_element(),
         };
 
-        // Backdrop + centered shadcn Dialog shell
+        // Backdrop + fixed-size centered shadcn Dialog shell (always 920x680, scrollable body, 200ms transitions)
         div()
             .id("unified-menu-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x0f172a70))
+            .bg(rgba(0x09090b80))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
                     .w(px(920.0))
-                    .max_h(px(760.0))
+                    .h(px(680.0))
                     .rounded_xl()
                     .bg(theme.modal_bg)
                     .border_1()
@@ -90,6 +90,7 @@ impl NeonePlayApp {
                     // Dialog Header
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_5()
                             .pt_4()
                             .pb_3()
@@ -135,17 +136,40 @@ impl NeonePlayApp {
                             .child(tabs_list(theme, top_tabs)),
                     )
                     .child(separator(theme))
-                    // Scrollable Tab Content Area
+                    // Scrollable Tab Content Area (fixed modal height -> smooth vertical scroll on overflow + 200ms tab transition)
                     .child(
                         div()
+                            .id("unified-menu-scroll-body")
                             .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .p_5()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(body),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
+                                    .child(body)
+                                    .with_animation(
+                                        gpui::ElementId::Name(
+                                            format!("tab-anim-{:?}", active_tab).into(),
+                                        ),
+                                        transition_200ms(),
+                                        |el, t| el.opacity(t).mt(px((1.0 - t) * 6.0)),
+                                    ),
+                            ),
+                    )
+                    .with_animation(
+                        "unified-menu-open-anim",
+                        transition_200ms(),
+                        |el, t| el.opacity(t).mt(px((1.0 - t) * 10.0)),
                     ),
+            )
+            .with_animation(
+                "unified-menu-backdrop-anim",
+                transition_200ms(),
+                |el, t| el.opacity(t),
             )
     }
 

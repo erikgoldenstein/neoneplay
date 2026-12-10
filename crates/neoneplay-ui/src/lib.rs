@@ -9,8 +9,8 @@ pub mod theme;
 
 use chrono::Utc;
 use gpui::{
-    App, Context, Entity, InteractiveElement, ParentElement, Render, Styled, Window, div,
-    prelude::*, px, rgb,
+    AnimationExt, App, Context, Entity, InteractiveElement, ParentElement, Render, Styled, Window,
+    div, prelude::*, px, rgb,
 };
 use neoneplay_auth::{AuthCredentials, AuthMethod, SecretBundle, ServerConfig, TokenManager};
 use neoneplay_core::{
@@ -28,7 +28,7 @@ use crate::state::{
     CARD_WIDTH, HistoryViewMode, HubState, LoNodeState, MenuTab, ToastMessage, WorkflowSubTab,
 };
 use crate::text_input::SimpleTextInput;
-use crate::theme::Theme;
+use crate::theme::{Theme, transition_200ms};
 
 /// Form state for the Server Manager modal.
 pub struct ServerForm {
@@ -148,7 +148,7 @@ impl NeonePlayApp {
             editing_id: None,
             org_name: cx.new(|cx| SimpleTextInput::new("Organization Name (e.g. AIRLINE XYZ)", false, cx)),
             base_url: cx.new(|cx| SimpleTextInput::new("https://neone.example.org", false, cx)),
-            color: "#DD7373".to_string(),
+            color: "#E11D48".to_string(),
             auth_kind: ServerAuthKind::None,
             use_proxy: true,
             auto_accept: false,
@@ -1188,8 +1188,10 @@ impl Render for NeonePlayApp {
             .when(self.active_menu.is_some(), |el| {
                 el.child(self.render_unified_menu(window, cx))
             })
-            // Toast notification banner
+            // Toast notification banner (200ms smooth slide & fade)
             .when_some(self.toast.clone(), |el, toast| {
+                let toast_anim_id =
+                    gpui::ElementId::Name(format!("toast-{}", toast.id).into());
                 el.child(
                     div()
                         .absolute()
@@ -1198,12 +1200,12 @@ impl Render for NeonePlayApp {
                         .max_w(px(420.0))
                         .px_4()
                         .py_2p5()
-                        .rounded_2xl()
+                        .rounded_xl()
                         .shadow_lg()
                         .bg(if toast.is_error {
                             theme.danger
                         } else {
-                            theme.accent_hover
+                            theme.accent
                         })
                         .text_color(rgb(0xffffff))
                         .text_sm()
@@ -1223,7 +1225,10 @@ impl Render for NeonePlayApp {
                                     cx.notify();
                                 }))
                                 .child("×"),
-                        ),
+                        )
+                        .with_animation(toast_anim_id, transition_200ms(), |el, t| {
+                            el.opacity(t).mb(px((1.0 - t) * -8.0))
+                        }),
                 )
             })
     }

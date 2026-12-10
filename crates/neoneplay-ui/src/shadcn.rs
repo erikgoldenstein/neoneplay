@@ -1,9 +1,9 @@
 use gpui::{
-    AnyElement, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, Rgba, SharedString,
-    Styled, Window, div, prelude::*, px, rgb, rgba,
+    AnimationExt, AnyElement, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, Rgba,
+    SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
 };
 
-use crate::theme::Theme;
+use crate::theme::{Theme, transition_200ms};
 
 /// shadcn/ui Button variants adapted to NE:ONE Play's Slate + Violet theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +207,7 @@ pub fn badge(
         .child(label.into())
 }
 
-/// shadcn/ui Toggle Switch row (`Label` + subtle pill switch).
+/// shadcn/ui Toggle Switch row (`Label` + smooth 200ms pill switch).
 pub fn switch_row(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -215,8 +215,10 @@ pub fn switch_row(
     theme: Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let elem_id: ElementId = id.into();
+    let anim_id = gpui::ElementId::Name(format!("sw-{elem_id}-{checked}").into());
     div()
-        .id(id.into())
+        .id(elem_id)
         .cursor_pointer()
         .flex()
         .items_center()
@@ -224,20 +226,32 @@ pub fn switch_row(
         .on_click(on_click)
         .child(
             div()
+                .relative()
                 .w(px(34.0))
                 .h(px(20.0))
-                .p(px(2.0))
                 .rounded_full()
                 .bg(if checked {
-                    theme.accent_hover
+                    theme.accent
                 } else {
                     theme.card_border
                 })
-                .flex()
-                .items_center()
-                .when(checked, |el| el.justify_end())
-                .when(!checked, |el| el.justify_start())
-                .child(div().size(px(16.0)).rounded_full().bg(rgb(0xffffff)).shadow_sm()),
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .size(px(16.0))
+                        .rounded_full()
+                        .bg(rgb(0xffffff))
+                        .shadow_sm()
+                        .with_animation(anim_id, transition_200ms(), move |thumb, t| {
+                            let x = if checked {
+                                2.0 + 14.0 * t
+                            } else {
+                                16.0 - 14.0 * t
+                            };
+                            thumb.left(px(x))
+                        }),
+                ),
         )
         .child(
             div()

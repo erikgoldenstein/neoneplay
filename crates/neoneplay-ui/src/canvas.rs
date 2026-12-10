@@ -1,7 +1,7 @@
 use gpui::{
-    ClipboardItem, Context, InteractiveElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathBuilder, ScrollEvent, Styled, Window, canvas, div, point,
-    prelude::*, px, rgb, rgba,
+    AnimationExt, ClipboardItem, Context, InteractiveElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, ScrollEvent, Styled, Window, canvas,
+    div, point, prelude::*, px, rgb, rgba,
 };
 use neoneplay_core::{
     CanvasPoint, FieldDiffKind, StagedChange, StagedOp, jsonld::is_valid_http_url,
@@ -12,7 +12,7 @@ use crate::state::{
     CARD_WIDTH, ExpansionState, HistoryViewMode, LoNodeState, MenuTab,
     compute_floating_edge_anchors,
 };
-use crate::theme::parse_hex_color;
+use crate::theme::{parse_hex_color, transition_200ms};
 
 impl NeonePlayApp {
     /// Full-viewport infinite dotted canvas with GPU-rendered floating bezier edges,
@@ -759,15 +759,18 @@ impl NeonePlayApp {
                             .child("↻"),
                     ),
             )
-            // Expanded Property List & Card Action Footer
+            // Expanded Property List & Card Action Footer (200ms smooth transition + scrollable overflow)
             .when(expansion != ExpansionState::Closed, |el| {
-                let max_h = if expansion == ExpansionState::Folded {
-                    px(200.0)
+                let target_h = if expansion == ExpansionState::Folded {
+                    200.0
                 } else {
-                    px(380.0)
+                    380.0
                 };
                 let rows = node.rows.clone();
                 let card_uri = node.uri.clone();
+                let anim_id = gpui::ElementId::Name(
+                    format!("card-exp-{}-{:?}", node.uri, expansion).into(),
+                );
                 el.child(
                     div()
                         .w_full()
@@ -775,12 +778,13 @@ impl NeonePlayApp {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        // Property rows
+                        // Scrollable property rows
                         .child(
                             div()
+                                .id(gpui::ElementId::Name(format!("props-{}", node.uri).into()))
                                 .w_full()
-                                .max_h(max_h)
-                                .overflow_hidden()
+                                .max_h(px(target_h))
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -1089,7 +1093,10 @@ impl NeonePlayApp {
                                             )
                                         }),
                                 ),
-                        ),
+                        )
+                        .with_animation(anim_id, transition_200ms(), |body, t| {
+                            body.opacity(t)
+                        }),
                 )
             })
     }
