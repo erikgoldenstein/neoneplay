@@ -2,6 +2,7 @@ pub mod canvas;
 pub mod header;
 pub mod modals;
 pub mod runtime;
+pub mod shadcn;
 pub mod state;
 pub mod text_input;
 pub mod theme;
@@ -23,7 +24,9 @@ use neoneplay_storage::AppConfig;
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use crate::state::{ActiveModal, CARD_WIDTH, HubState, LoNodeState, ToastMessage};
+use crate::state::{
+    CARD_WIDTH, HistoryViewMode, HubState, LoNodeState, MenuTab, ToastMessage, WorkflowSubTab,
+};
 use crate::text_input::SimpleTextInput;
 use crate::theme::Theme;
 
@@ -111,7 +114,9 @@ pub struct NeonePlayApp {
     pub viewport: CanvasViewport,
     pub dragging_node: Option<(String, f32, f32)>,
     pub panning_canvas: Option<(f32, f32)>,
-    pub active_modal: ActiveModal,
+    pub active_menu: Option<MenuTab>,
+    pub history_mode: HistoryViewMode,
+    pub workflow_tab: WorkflowSubTab,
     pub server_form: ServerForm,
     pub modal_forms: ModalForms,
     pub hub: HubState,
@@ -200,7 +205,9 @@ impl NeonePlayApp {
             viewport: CanvasViewport::default(),
             dragging_node: None,
             panning_canvas: None,
-            active_modal: ActiveModal::None,
+            active_menu: None,
+            history_mode: HistoryViewMode::AllOpenData,
+            workflow_tab: WorkflowSubTab::ActionRequests,
             server_form,
             modal_forms,
             hub: HubState::default(),
@@ -621,12 +628,19 @@ impl NeonePlayApp {
         .detach();
     }
 
+    pub fn open_menu(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
+        if self.active_menu == Some(tab) {
+            self.active_menu = None;
+        } else {
+            self.active_menu = Some(tab);
+        }
+        cx.notify();
+    }
+
     pub fn load_events_for_lo(&mut self, lo_uri: String, cx: &mut Context<Self>) {
         self.hub.selected_lo_uri = Some(lo_uri.clone());
         self.hub.events_loading = true;
-        self.active_modal = ActiveModal::Events {
-            lo_uri: lo_uri.clone(),
-        };
+        self.active_menu = Some(MenuTab::Events);
         cx.notify();
 
         let client = self.client.clone();
@@ -706,9 +720,10 @@ impl NeonePlayApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(msg) => {
                     app.show_toast(msg, false, cx);
-                    if let ActiveModal::Events { ref lo_uri } = app.active_modal {
-                        let u = lo_uri.clone();
-                        app.load_events_for_lo(u, cx);
+                    if app.active_menu == Some(MenuTab::Events) {
+                        if let Some(u) = app.hub.selected_lo_uri.clone() {
+                            app.load_events_for_lo(u, cx);
+                        }
                     }
                 }
                 Err(e) => app.show_toast(format!("Event creation failed: {e}"), true, cx),
@@ -996,7 +1011,7 @@ impl NeonePlayApp {
             .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok(uri) => {
-                    app.active_modal = ActiveModal::None;
+                    app.active_menu = None;
                     app.show_toast(format!("Created {uri}"), false, cx);
                     let pos = CanvasPoint {
                         x: 160.0 + (app.nodes.len() as f32) * 40.0,
@@ -1169,9 +1184,9 @@ impl Render for NeonePlayApp {
             .child(self.render_canvas(window, cx))
             // Floating Top Header bar (z-10)
             .child(self.render_header(window, cx))
-            // Active Modal overlay (z-20)
-            .when(self.active_modal != ActiveModal::None, |el| {
-                el.child(self.render_active_modal(window, cx))
+            // Active Unified Menu overlay (z-20)
+            .when(self.active_menu.is_some(), |el| {
+                el.child(self.render_unified_menu(window, cx))
             })
             // Toast notification banner
             .when_some(self.toast.clone(), |el, toast| {

@@ -9,7 +9,8 @@ use neoneplay_core::{
 
 use crate::NeonePlayApp;
 use crate::state::{
-    ActiveModal, CARD_WIDTH, ExpansionState, HubTab, LoNodeState, compute_floating_edge_anchors,
+    CARD_WIDTH, ExpansionState, HistoryViewMode, LoNodeState, MenuTab,
+    compute_floating_edge_anchors,
 };
 use crate::theme::parse_hex_color;
 
@@ -273,7 +274,7 @@ impl NeonePlayApp {
                                                 .text_color(rgb(0xffffff))
                                                 .text_sm()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.active_modal = ActiveModal::ServerManager;
+                                                    this.active_menu = Some(MenuTab::Servers);
                                                     cx.notify();
                                                 }))
                                                 .child("Configure Servers"),
@@ -290,7 +291,7 @@ impl NeonePlayApp {
                                                 .border_color(theme.card_border)
                                                 .text_sm()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.active_modal = ActiveModal::CreateLo;
+                                                    this.active_menu = Some(MenuTab::Create);
                                                     cx.notify();
                                                 }))
                                                 .child("Create Logistics Object"),
@@ -1036,9 +1037,9 @@ impl NeonePlayApp {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.hub.selected_lo_uri =
                                                             Some(uri_history.clone());
-                                                        this.active_modal = ActiveModal::History {
-                                                            selected_only: true,
-                                                        };
+                                                        this.history_mode =
+                                                            HistoryViewMode::SelectedItem;
+                                                        this.active_menu = Some(MenuTab::History);
                                                         cx.notify();
                                                     }))
                                                     .child("History"),
@@ -1057,10 +1058,9 @@ impl NeonePlayApp {
                                                     .text_color(rgb(0xffffff))
                                                     .text_xs()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.active_modal =
-                                                            ActiveModal::OneRecordHub {
-                                                                tab: HubTab::AuditTrail,
-                                                            };
+                                                        this.history_mode =
+                                                            HistoryViewMode::ServerAuditTrail;
+                                                        this.active_menu = Some(MenuTab::History);
                                                         this.load_audit_trail(
                                                             uri_audit.clone(),
                                                             cx,

@@ -2,7 +2,7 @@ use gpui::{Context, InteractiveElement, ParentElement, Styled, Window, div, prel
 use neoneplay_core::{CanvasPoint, jsonld::is_valid_http_url};
 
 use crate::NeonePlayApp;
-use crate::state::{ActiveModal, HubTab};
+use crate::state::MenuTab;
 
 impl NeonePlayApp {
     /// 1-to-1 top Header bar matching `src/components/Header/Header.js` + `Searchbar.js`.
@@ -179,8 +179,7 @@ impl NeonePlayApp {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_modal = ActiveModal::BulkEvents;
-                                    cx.notify();
+                                    this.open_menu(MenuTab::Events, cx);
                                 }))
                                 .child(format!("Bulk Event ({selected_count})")),
                         )
@@ -216,70 +215,33 @@ impl NeonePlayApp {
                             }))
                             .child(if live_watch { "● Live" } else { "○ Watch" }),
                     )
-                    // Native History & Change Feed
-                    .child(self.header_circle_button(
-                        "btn-history",
-                        if history_count > 0 { "H*" } else { "H" },
-                        matches!(self.active_modal, ActiveModal::History { .. }),
-                        cx.listener(|this, _, _, cx| {
-                            this.active_modal = if matches!(
-                                this.active_modal,
-                                ActiveModal::History { .. }
-                            ) {
-                                ActiveModal::None
-                            } else {
-                                ActiveModal::History {
-                                    selected_only: false,
-                                }
-                            };
-                            cx.notify();
-                        }),
-                    ))
-                    // Add Logistics Object (+)
+                    // Create Logistics Object (+)
                     .child(self.header_circle_button(
                         "btn-add-lo",
                         "+",
-                        self.active_modal == ActiveModal::CreateLo,
+                        self.active_menu == Some(MenuTab::Create),
                         cx.listener(|this, _, _, cx| {
-                            this.active_modal = if this.active_modal == ActiveModal::CreateLo {
-                                ActiveModal::None
-                            } else {
-                                ActiveModal::CreateLo
-                            };
-                            cx.notify();
+                            this.open_menu(MenuTab::Create, cx);
                         }),
                     ))
-                    // Server Manager (Gear)
+                    // History & Live Changes (H)
+                    .child(self.header_circle_button(
+                        "btn-history",
+                        if history_count > 0 { "H*" } else { "H" },
+                        self.active_menu == Some(MenuTab::History),
+                        cx.listener(|this, _, _, cx| {
+                            this.open_menu(MenuTab::History, cx);
+                        }),
+                    ))
+                    // Unified Menu / Settings (Gear)
                     .child(self.header_circle_button(
                         "btn-server-mgr",
                         "⚙",
-                        self.active_modal == ActiveModal::ServerManager,
+                        self.active_menu.is_some()
+                            && self.active_menu != Some(MenuTab::Create)
+                            && self.active_menu != Some(MenuTab::History),
                         cx.listener(|this, _, _, cx| {
-                            this.active_modal = if this.active_modal == ActiveModal::ServerManager {
-                                ActiveModal::None
-                            } else {
-                                ActiveModal::ServerManager
-                            };
-                            cx.notify();
-                        }),
-                    ))
-                    // ONE Record 2.3.0 Hub (Action Requests, Audit Trail, Subscriptions, Delegations, Verifications)
-                    .child(self.header_circle_button(
-                        "btn-1r-hub",
-                        "1R",
-                        matches!(self.active_modal, ActiveModal::OneRecordHub { .. }),
-                        cx.listener(|this, _, _, cx| {
-                            this.active_modal = if matches!(
-                                this.active_modal,
-                                ActiveModal::OneRecordHub { .. }
-                            ) {
-                                ActiveModal::None
-                            } else {
-                                ActiveModal::OneRecordHub {
-                                    tab: HubTab::ActionRequests,
-                                }
-                            };
-                            cx.notify();
+                            this.open_menu(MenuTab::Servers, cx);
                         }),
                     ))
                     // Dark / Light Mode Switch
@@ -289,20 +251,6 @@ impl NeonePlayApp {
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_theme(cx);
-                        }),
-                    ))
-                    // Save / Restore Network
-                    .child(self.header_circle_button(
-                        "btn-network-io",
-                        "⇅",
-                        self.active_modal == ActiveModal::NetworkIo,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_modal = if this.active_modal == ActiveModal::NetworkIo {
-                                ActiveModal::None
-                            } else {
-                                ActiveModal::NetworkIo
-                            };
-                            cx.notify();
                         }),
                     )),
             )

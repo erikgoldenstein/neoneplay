@@ -35,22 +35,66 @@ impl ExpansionState {
 
 pub const CARD_WIDTH: f32 = 350.0;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActiveModal {
-    None,
-    ServerManager,
-    CreateLo,
-    Events { lo_uri: String },
-    BulkEvents,
-    History { selected_only: bool },
-    OneRecordHub { tab: HubTab },
-    NetworkIo,
+/// Single unified menu tabs in an intuitive human workflow order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTab {
+    Servers,
+    Create,
+    Events,
+    History,
+    Workflows,
+    Ontologies,
+    Workspace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HubTab {
+impl MenuTab {
+    pub const ALL: [Self; 7] = [
+        Self::Servers,
+        Self::Create,
+        Self::Events,
+        Self::History,
+        Self::Workflows,
+        Self::Ontologies,
+        Self::Workspace,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Servers => "Servers",
+            Self::Create => "Create LO",
+            Self::Events => "Events",
+            Self::History => "History",
+            Self::Workflows => "Workflows",
+            Self::Ontologies => "Ontologies",
+            Self::Workspace => "Workspace",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Servers => "Manage ONE Record server connections, OIDC/SAML SSO, and discovery",
+            Self::Create => "Create a new Logistics Object using your active ontologies",
+            Self::Events => "Inspect and post LogisticsEvents, StatusUpdateEvents, or Bulk Events",
+            Self::History => "Track live changes, field diffs, snapshots, and server Audit Trails",
+            Self::Workflows => "Action Requests, Subscriptions, Access Delegations & Verifications",
+            Self::Ontologies => "Select ONE Record versions and load custom .ttl extension ontologies",
+            Self::Workspace => "Save or restore canvas networks, proxy routing, and appearance",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryViewMode {
+    #[default]
+    AllOpenData,
+    SelectedItem,
+    ServerAuditTrail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkflowSubTab {
+    #[default]
     ActionRequests,
-    AuditTrail,
     Subscriptions,
     AccessDelegations,
     Verifications,

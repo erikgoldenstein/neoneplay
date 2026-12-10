@@ -1,12 +1,16 @@
 use gpui::{
     ClipboardItem, Context, InteractiveElement, ParentElement, Styled, Window, div, prelude::*, px,
-    rgb, rgba,
+    rgba,
 };
 use neoneplay_auth::AuthMethod;
 use neoneplay_core::{CanvasDocument, FieldDiffKind, RequestStatus};
 use neoneplay_ontology::OntologyVersion;
 
-use crate::state::{ActiveModal, HubTab, export_canvas_document};
+use crate::shadcn::{
+    BadgeVariant, ButtonVariant, badge, button, card, empty_state, field, muted_box,
+    section_header, separator, switch_row, tab_trigger, tabs_list,
+};
+use crate::state::{HistoryViewMode, MenuTab, WorkflowSubTab, export_canvas_document};
 use crate::theme::parse_hex_color;
 use crate::{NeonePlayApp, ServerAuthKind};
 
@@ -15,101 +19,140 @@ const PRESET_COLORS: &[&str] = &[
 ];
 
 impl NeonePlayApp {
-    pub fn render_active_modal(
+    /// Single unified shadcn/ui-styled Menu dialog with ordered, human-intuitive tabs.
+    pub fn render_unified_menu(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
-        let content = match &self.active_modal {
-            ActiveModal::None => div().into_any_element(),
-            ActiveModal::ServerManager => self.render_server_manager_modal(window, cx).into_any_element(),
-            ActiveModal::CreateLo => self.render_create_lo_modal(window, cx).into_any_element(),
-            ActiveModal::Events { lo_uri } => self
-                .render_events_modal(vec![lo_uri.clone()], false, window, cx)
-                .into_any_element(),
-            ActiveModal::BulkEvents => {
-                let uris: Vec<String> = self.hub.selected_nodes.iter().cloned().collect();
-                self.render_events_modal(uris, true, window, cx)
-                    .into_any_element()
-            }
-            ActiveModal::History { selected_only } => self
-                .render_history_modal(*selected_only, window, cx)
-                .into_any_element(),
-            ActiveModal::OneRecordHub { tab } => {
-                self.render_hub_modal(*tab, window, cx).into_any_element()
-            }
-            ActiveModal::NetworkIo => self.render_network_io_modal(window, cx).into_any_element(),
+        let active_tab = self.active_menu.unwrap_or(MenuTab::Servers);
+
+        let top_tabs: Vec<_> = MenuTab::ALL
+            .into_iter()
+            .map(|tab| {
+                let label = match tab {
+                    MenuTab::Servers if !self.config.servers.is_empty() => {
+                        format!("Servers ({})", self.config.servers.len())
+                    }
+                    MenuTab::History if !self.hub.history_feed.is_empty() => {
+                        format!("History ({})", self.hub.history_feed.len())
+                    }
+                    MenuTab::Workflows if !self.hub.action_requests.is_empty() => {
+                        format!("Workflows ({})", self.hub.action_requests.len())
+                    }
+                    _ => tab.label().to_string(),
+                };
+                tab_trigger(
+                    gpui::ElementId::Name(format!("menu-tab-{:?}", tab).into()),
+                    label,
+                    tab == active_tab,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.active_menu = Some(tab);
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+
+        let body = match active_tab {
+            MenuTab::Servers => self.render_tab_servers(window, cx).into_any_element(),
+            MenuTab::Create => self.render_tab_create(window, cx).into_any_element(),
+            MenuTab::Events => self.render_tab_events(window, cx).into_any_element(),
+            MenuTab::History => self.render_tab_history(window, cx).into_any_element(),
+            MenuTab::Workflows => self.render_tab_workflows(window, cx).into_any_element(),
+            MenuTab::Ontologies => self.render_tab_ontologies(window, cx).into_any_element(),
+            MenuTab::Workspace => self.render_tab_workspace(window, cx).into_any_element(),
         };
 
+        // Backdrop + centered shadcn Dialog shell
         div()
-            .id("modal-backdrop")
+            .id("unified-menu-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x0f172a66))
+            .bg(rgba(0x0f172a70))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
-                    .w(px(860.0))
-                    .max_h(px(720.0))
-                    .p_5()
-                    .rounded_3xl()
+                    .w(px(920.0))
+                    .max_h(px(760.0))
+                    .rounded_xl()
                     .bg(theme.modal_bg)
                     .border_1()
                     .border_color(theme.card_border)
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap_3()
                     .overflow_hidden()
-                    // Top close button row (1-to-1 with Settings.js / EventPanel.js)
+                    // Dialog Header
                     .child(
                         div()
+                            .px_5()
+                            .pt_4()
+                            .pb_3()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(match &self.active_modal {
-                                        ActiveModal::ServerManager => "ONE Record Server Manager",
-                                        ActiveModal::CreateLo => "Create Logistics Object (Cargo 3.3.0)",
-                                        ActiveModal::Events { .. } => "Logistics Events (Cargo 3.3.0)",
-                                        ActiveModal::BulkEvents => "Bulk Logistics Events (API 2.3.0)",
-                                        ActiveModal::History { .. } => "Live Change History & Snapshots",
-                                        ActiveModal::OneRecordHub { .. } => "ONE Record 2026-07 Hub",
-                                        ActiveModal::NetworkIo => "Save / Restore Network",
-                                        ActiveModal::None => "",
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("modal-close-btn")
-                                    .cursor_pointer()
-                                    .size(px(34.0))
-                                    .rounded_full()
-                                    .bg(theme.accent)
-                                    .hover(|s| s.bg(theme.accent_hover))
-                                    .text_color(rgb(0xffffff))
-                                    .font_weight(gpui::FontWeight::BOLD)
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_modal = ActiveModal::None;
-                                        cx.notify();
-                                    }))
-                                    .child("×"),
-                            ),
+                                    .items_start()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(active_tab.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(active_tab.subtitle()),
+                                            ),
+                                    )
+                                    .child(button(
+                                        "menu-close-btn",
+                                        "Close",
+                                        ButtonVariant::Ghost,
+                                        theme,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_menu = None;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            // Single shadcn segmented TabsList
+                            .child(tabs_list(theme, top_tabs)),
                     )
-                    .child(div().flex_1().overflow_hidden().child(content)),
+                    .child(separator(theme))
+                    // Scrollable Tab Content Area
+                    .child(
+                        div()
+                            .flex_1()
+                            .p_5()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(body),
+                    ),
             )
     }
 
-    fn render_server_manager_modal(
+    // -----------------------------------------------------------------------
+    // Tab 1: Servers (Persistent Connections, Auth/SSO, Discovery & Ontologies)
+    // -----------------------------------------------------------------------
+    fn render_tab_servers(
         &self,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -120,264 +163,256 @@ impl NeonePlayApp {
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            // Proxy configuration bar (route via proxy by default!)
+            .gap_4()
+            // Saved Connections Card
             .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Default CORS Proxy URL:"),
-                    )
-                    .child(div().flex_1().child(self.server_form.proxy_url_input.clone())),
-            )
-            // Saved Servers Table
-            .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!("Saved Connections ({})", servers.len())),
-                    )
+                card(theme)
+                    .child(section_header(
+                        theme,
+                        "Connected ONE Record Servers",
+                        "Connections persist across restarts. Click Discover to inspect API & ontology versions.",
+                    ))
                     .when(servers.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child("No servers configured yet. Add a NE:ONE server below."),
-                        )
+                        el.child(empty_state(
+                            theme,
+                            "No servers configured",
+                            "Add a NE:ONE or ONE Record server below to get started.",
+                        ))
                     })
                     .children(servers.into_iter().map(|srv| {
                         let sid = srv.id;
                         let is_oidc = matches!(srv.auth_method, AuthMethod::OidcPkce { .. });
                         let creds = self.client.token_manager().get_credentials(sid);
-                        let tok_status = match &srv.auth_method {
-                            AuthMethod::None => "Open".to_string(),
-                            AuthMethod::StaticBearer => {
+                        let (auth_label, auth_variant) = match &srv.auth_method {
+                            AuthMethod::None => ("No Auth", BadgeVariant::Secondary),
+                            AuthMethod::StaticBearer => (
                                 if creds.static_token.is_some() {
-                                    "Static Bearer".to_string()
+                                    "Static Bearer"
                                 } else {
-                                    "No Token".to_string()
-                                }
-                            }
-                            AuthMethod::OAuth2ClientCredentials { .. } => {
+                                    "Missing Token"
+                                },
+                                BadgeVariant::Accent,
+                            ),
+                            AuthMethod::OAuth2ClientCredentials { .. } => (
                                 if creds.token_state.is_valid() {
-                                    "ClientCreds (Active)".to_string()
+                                    "Client Creds · Active"
                                 } else {
-                                    "ClientCreds (Auto)".to_string()
-                                }
-                            }
-                            AuthMethod::OidcPkce { .. } => {
+                                    "Client Creds · Auto"
+                                },
+                                BadgeVariant::Success,
+                            ),
+                            AuthMethod::OidcPkce { .. } => (
                                 if creds.token_state.is_valid() {
-                                    "SSO Active (Auto-Renew)".to_string()
+                                    "SSO Active · Auto-Renew"
                                 } else {
-                                    "SSO Sign-in Needed".to_string()
-                                }
+                                    "SSO Sign-in Needed"
+                                },
+                                if creds.token_state.is_valid() {
+                                    BadgeVariant::Success
+                                } else {
+                                    BadgeVariant::Warning
+                                },
+                            ),
+                            AuthMethod::TokenExchange { .. } => {
+                                ("Token Exchange", BadgeVariant::Accent)
                             }
-                            AuthMethod::TokenExchange { .. } => "Token Exchange".to_string(),
-                            AuthMethod::SharedProfile { .. } => "Shared Profile".to_string(),
+                            AuthMethod::SharedProfile { .. } => {
+                                ("Shared Profile", BadgeVariant::Secondary)
+                            }
                         };
 
-                        div()
-                            .p_2()
-                            .rounded_xl()
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.card_border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                        let onts = srv
+                            .server_info
+                            .as_ref()
+                            .map(|i| i.supported_ontologies.clone())
+                            .unwrap_or_default();
+
+                        muted_box(theme)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .justify_between()
+                                    .gap_3()
                                     .child(
                                         div()
-                                            .size(px(14.0))
-                                            .rounded_full()
-                                            .bg(parse_hex_color(&srv.color)),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .size(px(12.0))
+                                                    .rounded_full()
+                                                    .bg(parse_hex_color(&srv.color)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .child(srv.org_name.clone()),
+                                                            )
+                                                            .child(badge(
+                                                                auth_label,
+                                                                auth_variant,
+                                                                theme,
+                                                            ))
+                                                            .child(badge(
+                                                                if srv.use_proxy {
+                                                                    "Proxy"
+                                                                } else {
+                                                                    "Direct"
+                                                                },
+                                                                BadgeVariant::Outline,
+                                                                theme,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.text_muted)
+                                                            .child(srv.base_url.clone()),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .child(srv.org_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.text_muted)
-                                                    .child(format!(
-                                                        "{} · {} · {}",
-                                                        srv.base_url,
-                                                        tok_status,
-                                                        if srv.use_proxy { "Proxy" } else { "Direct" }
-                                                    )),
-                                            )
-                                            // Per-server advertised ontologies from GET / ServerInformation
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_1()
-                                                    .pt_0p5()
-                                                    .children({
-                                                        let onts = srv
-                                                            .server_info
-                                                            .as_ref()
-                                                            .map(|i| i.supported_ontologies.clone())
-                                                            .unwrap_or_default();
-                                                        if onts.is_empty() {
-                                                            vec![
-                                                                div()
-                                                                    .px_1p5()
-                                                                    .py_0p5()
-                                                                    .rounded_md()
-                                                                    .bg(theme.pill_bg)
-                                                                    .text_xs()
-                                                                    .text_color(theme.text_muted)
-                                                                    .child("Ontologies: click Discover")
-                                                            ]
-                                                        } else {
-                                                            onts.into_iter()
-                                                                .map(|o| {
-                                                                    let short = o
-                                                                        .trim_start_matches("https://onerecord.iata.org/ns/")
-                                                                        .to_string();
-                                                                    div()
-                                                                        .px_1p5()
-                                                                        .py_0p5()
-                                                                        .rounded_md()
-                                                                        .bg(theme.pill_bg)
-                                                                        .text_xs()
-                                                                        .text_color(theme.accent_hover)
-                                                                        .child(short)
-                                                                })
-                                                                .collect()
-                                                        }
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(is_oidc, |el| {
+                                                el.child(button(
+                                                    gpui::ElementId::Name(
+                                                        format!("sso-{sid}").into(),
+                                                    ),
+                                                    "SSO Login",
+                                                    ButtonVariant::Primary,
+                                                    theme,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_sso_login(sid, cx);
                                                     }),
-                                            ),
+                                                ))
+                                            })
+                                            .child(button(
+                                                gpui::ElementId::Name(format!("disc-{sid}").into()),
+                                                "Discover",
+                                                ButtonVariant::Outline,
+                                                theme,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.discover_server(sid, cx);
+                                                }),
+                                            ))
+                                            .child(button(
+                                                gpui::ElementId::Name(
+                                                    format!("rm-srv-{sid}").into(),
+                                                ),
+                                                "Remove",
+                                                ButtonVariant::Destructive,
+                                                theme,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_server(sid, cx);
+                                                }),
+                                            )),
                                     ),
                             )
+                            // Per-server ontologies row
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap_1p5()
-                                    .when(is_oidc, |el| {
-                                        el.child(
-                                            div()
-                                                .id(gpui::ElementId::Name(
-                                                    format!("sso-{sid}").into(),
-                                                ))
-                                                .cursor_pointer()
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_full()
-                                                .bg(theme.accent_hover)
-                                                .text_color(rgb(0xffffff))
-                                                .text_xs()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_sso_login(sid, cx);
-                                                }))
-                                                .child("SSO Login"),
-                                        )
-                                    })
                                     .child(
                                         div()
-                                            .id(gpui::ElementId::Name(format!("disc-{sid}").into()))
-                                            .cursor_pointer()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(theme.accent)
-                                            .text_color(rgb(0xffffff))
                                             .text_xs()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.discover_server(sid, cx);
-                                            }))
-                                            .child("Discover"),
+                                            .text_color(theme.text_muted)
+                                            .child("Ontologies:"),
                                     )
-                                    .child(
-                                        div()
-                                            .id(gpui::ElementId::Name(format!("rm-srv-{sid}").into()))
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(theme.danger)
-                                            .text_color(rgb(0xffffff))
-                                            .text_xs()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_server(sid, cx);
-                                            }))
-                                            .child("Delete"),
-                                    ),
+                                    .children(if onts.is_empty() {
+                                        vec![badge(
+                                            "Not discovered yet",
+                                            BadgeVariant::Outline,
+                                            theme,
+                                        )]
+                                    } else {
+                                        onts.into_iter()
+                                            .map(|o| {
+                                                let short = o
+                                                    .trim_start_matches(
+                                                        "https://onerecord.iata.org/ns/",
+                                                    )
+                                                    .to_string();
+                                                badge(short, BadgeVariant::Accent, theme)
+                                            })
+                                            .collect()
+                                    }),
                             )
                     })),
             )
-            // Add / Edit Server Form
+            // Add New Server Card
             .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Add ONE Record Server"),
-                    )
+                card(theme)
+                    .child(section_header(
+                        theme,
+                        "Add Server Connection",
+                        "Configure endpoint, card accent color, proxy routing, and authentication.",
+                    ))
                     .child(
                         div()
                             .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(self.server_form.org_name.clone()))
-                            .child(div().flex_1().child(self.server_form.base_url.clone())),
+                            .gap_3()
+                            .child(
+                                div().flex_1().child(field(
+                                    theme,
+                                    "Organization Name",
+                                    self.server_form.org_name.clone(),
+                                )),
+                            )
+                            .child(
+                                div().flex_1().child(field(
+                                    theme,
+                                    "Server Base URL",
+                                    self.server_form.base_url.clone(),
+                                )),
+                            ),
                     )
-                    // Color Swatches + Proxy & Auto-Accept toggles
+                    // Color swatches + Switches
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_3()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(div().text_xs().child("Color:"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text_secondary)
+                                            .child("Card Color:"),
+                                    )
                                     .children(PRESET_COLORS.iter().map(|hex| {
                                         let hex_str = (*hex).to_string();
                                         let active = self.server_form.color == *hex;
                                         div()
                                             .id(gpui::ElementId::Name(format!("col-{hex}").into()))
                                             .cursor_pointer()
-                                            .size(px(20.0))
+                                            .size(px(18.0))
                                             .rounded_full()
                                             .bg(parse_hex_color(hex))
                                             .border_2()
@@ -396,1193 +431,1220 @@ impl NeonePlayApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("toggle-use-proxy")
-                                            .cursor_pointer()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(if self.server_form.use_proxy {
-                                                theme.accent
-                                            } else {
-                                                theme.pill_bg
-                                            })
-                                            .text_color(if self.server_form.use_proxy {
-                                                rgb(0xffffff)
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .text_xs()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.server_form.use_proxy =
-                                                    !this.server_form.use_proxy;
-                                                cx.notify();
-                                            }))
-                                            .child(if self.server_form.use_proxy {
-                                                "✓ Via Proxy"
-                                            } else {
-                                                "Direct"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("toggle-auto-accept")
-                                            .cursor_pointer()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(if self.server_form.auto_accept {
-                                                theme.accent
-                                            } else {
-                                                theme.pill_bg
-                                            })
-                                            .text_color(if self.server_form.auto_accept {
-                                                rgb(0xffffff)
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .text_xs()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.server_form.auto_accept =
-                                                    !this.server_form.auto_accept;
-                                                cx.notify();
-                                            }))
-                                            .child(if self.server_form.auto_accept {
-                                                "✓ Auto-Accept PATCH"
-                                            } else {
-                                                "Manual PATCH Approval"
-                                            }),
-                                    ),
-                            ),
-                    )
-                    // Auth Mode Selector Pills
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1p5()
-                            .children(
-                                [
-                                    ServerAuthKind::None,
-                                    ServerAuthKind::StaticBearer,
-                                    ServerAuthKind::ClientCredentials,
-                                    ServerAuthKind::OidcPkceSso,
-                                ]
-                                .into_iter()
-                                .map(|kind| {
-                                    let active = self.server_form.auth_kind == kind;
-                                    div()
-                                        .id(gpui::ElementId::Name(
-                                            format!("auth-{:?}", kind).into(),
-                                        ))
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(if active {
-                                            theme.accent_hover
-                                        } else {
-                                            theme.pill_bg
-                                        })
-                                        .text_color(if active {
-                                            rgb(0xffffff)
-                                        } else {
-                                            theme.text_primary
-                                        })
-                                        .text_xs()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.server_form.auth_kind = kind;
+                                    .gap_4()
+                                    .child(switch_row(
+                                        "toggle-use-proxy",
+                                        "Route via Proxy",
+                                        self.server_form.use_proxy,
+                                        theme,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.server_form.use_proxy =
+                                                !this.server_form.use_proxy;
                                             cx.notify();
-                                        }))
-                                        .child(kind.label())
-                                }),
-                            ),
-                    )
-                    // Conditional Auth Fields
-                    .when(self.server_form.auth_kind == ServerAuthKind::StaticBearer, |el| {
-                        el.child(self.server_form.static_token.clone())
-                    })
-                    .when(
-                        self.server_form.auth_kind == ServerAuthKind::ClientCredentials,
-                        |el| {
-                            el.child(self.server_form.token_url.clone())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(div().flex_1().child(self.server_form.client_id.clone()))
-                                        .child(div().flex_1().child(self.server_form.client_secret.clone())),
-                                )
-                                .child(self.server_form.scopes.clone())
-                        },
-                    )
-                    .when(self.server_form.auth_kind == ServerAuthKind::OidcPkceSso, |el| {
-                        el.child(self.server_form.issuer_url.clone())
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(div().flex_1().child(self.server_form.client_id.clone()))
-                                    .child(div().flex_1().child(self.server_form.idp_hint.clone())),
-                            )
-                            .child(self.server_form.scopes.clone())
-                    })
-                    // Save Button
-                    .child(
-                        div()
-                            .id("save-server-btn")
-                            .cursor_pointer()
-                            .w_full()
-                            .py_2()
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .hover(|s| s.bg(theme.accent_hover))
-                            .text_color(rgb(0xffffff))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_server_from_form(cx);
-                            }))
-                            .child("+ Save Server Connection"),
-                    ),
-            )
-            // Multi-Ontology Selection (Built-in ONE Record Historic Versions + Custom Extensions)
-            .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Active Ontologies (Multi-Select & Extensions)"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .child(format!(
-                                        "{} classes · {} props",
-                                        self.ontology.classes.len(),
-                                        self.ontology.properties.len()
+                                        }),
+                                    ))
+                                    .child(switch_row(
+                                        "toggle-auto-accept",
+                                        "Auto-Accept PATCH",
+                                        self.server_form.auto_accept,
+                                        theme,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.server_form.auto_accept =
+                                                !this.server_form.auto_accept;
+                                            cx.notify();
+                                        }),
                                     )),
                             ),
                     )
-                    // Built-in ONE Record versions (2026-07 default + all historic versions)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .children(OntologyVersion::ALL.into_iter().map(|ver| {
-                                let enabled = self.config.enabled_ontology_versions.contains(&ver);
-                                div()
-                                    .id(gpui::ElementId::Name(format!("ont-{}", ver.id()).into()))
-                                    .cursor_pointer()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(if enabled {
-                                        theme.accent_hover
-                                    } else {
-                                        theme.card_bg
-                                    })
-                                    .text_color(if enabled {
-                                        rgb(0xffffff)
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_ontology_version(ver, cx);
-                                    }))
-                                    .child(if enabled {
-                                        format!("✓ {}", ver.label())
-                                    } else {
-                                        ver.label().to_string()
-                                    })
-                            })),
+                    // Auth Method segmented selector
+                    .child(tabs_list(
+                        theme,
+                        [
+                            ServerAuthKind::None,
+                            ServerAuthKind::StaticBearer,
+                            ServerAuthKind::ClientCredentials,
+                            ServerAuthKind::OidcPkceSso,
+                        ]
+                        .into_iter()
+                        .map(|kind| {
+                            tab_trigger(
+                                gpui::ElementId::Name(format!("auth-{:?}", kind).into()),
+                                kind.label(),
+                                self.server_form.auth_kind == kind,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.server_form.auth_kind = kind;
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .collect(),
+                    ))
+                    .when(
+                        self.server_form.auth_kind == ServerAuthKind::StaticBearer,
+                        |el| {
+                            el.child(field(
+                                theme,
+                                "Bearer Token",
+                                self.server_form.static_token.clone(),
+                            ))
+                        },
                     )
-                    // Custom internal extension ontologies list
-                    .children(self.config.custom_ontologies.clone().into_iter().map(|ext| {
-                        let ext_id = ext.id;
-                        div()
-                            .p_1p5()
-                            .rounded_xl()
-                            .bg(theme.card_bg)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(format!("{} ({}:)", ext.name, ext.namespace_prefix))
+                    .when(
+                        self.server_form.auth_kind == ServerAuthKind::ClientCredentials,
+                        |el| {
+                            el.child(field(
+                                theme,
+                                "Token Endpoint URL",
+                                self.server_form.token_url.clone(),
+                            ))
                             .child(
                                 div()
                                     .flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .id(gpui::ElementId::Name(format!("tog-ext-{ext_id}").into()))
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(if ext.enabled {
-                                                theme.success
-                                            } else {
-                                                theme.pill_bg
-                                            })
-                                            .text_color(if ext.enabled {
-                                                rgb(0xffffff)
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_custom_ontology(ext_id, cx);
-                                            }))
-                                            .child(if ext.enabled { "Enabled" } else { "Disabled" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(gpui::ElementId::Name(format!("del-ext-{ext_id}").into()))
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(theme.danger)
-                                            .text_color(rgb(0xffffff))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_custom_ontology(ext_id, cx);
-                                            }))
-                                            .child("×"),
-                                    ),
+                                    .gap_3()
+                                    .child(div().flex_1().child(field(
+                                        theme,
+                                        "Client ID",
+                                        self.server_form.client_id.clone(),
+                                    )))
+                                    .child(div().flex_1().child(field(
+                                        theme,
+                                        "Client Secret",
+                                        self.server_form.client_secret.clone(),
+                                    ))),
                             )
-                    }))
-                    // Add custom .ttl extension ontology
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(self.server_form.custom_ont_name.clone()))
-                            .child(div().w(px(120.0)).child(self.server_form.custom_ont_prefix.clone())),
+                            .child(field(theme, "Scopes", self.server_form.scopes.clone()))
+                        },
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(self.server_form.custom_ont_ttl.clone()))
+                    .when(
+                        self.server_form.auth_kind == ServerAuthKind::OidcPkceSso,
+                        |el| {
+                            el.child(field(
+                                theme,
+                                "OIDC Broker Issuer URL",
+                                self.server_form.issuer_url.clone(),
+                            ))
                             .child(
                                 div()
-                                    .id("add-custom-ont-btn")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .bg(theme.accent)
-                                    .hover(|s| s.bg(theme.accent_hover))
-                                    .text_color(rgb(0xffffff))
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.add_custom_ontology(cx);
-                                    }))
-                                    .child("+ Add .ttl"),
-                            ),
+                                    .flex()
+                                    .gap_3()
+                                    .child(div().flex_1().child(field(
+                                        theme,
+                                        "Client ID",
+                                        self.server_form.client_id.clone(),
+                                    )))
+                                    .child(div().flex_1().child(field(
+                                        theme,
+                                        "SAML Broker IdP Hint (optional)",
+                                        self.server_form.idp_hint.clone(),
+                                    ))),
+                            )
+                            .child(field(theme, "Scopes", self.server_form.scopes.clone()))
+                        },
+                    )
+                    .child(
+                        div().flex().justify_end().child(button(
+                            "save-server-btn",
+                            "Save Server Connection",
+                            ButtonVariant::Primary,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.save_server_from_form(cx);
+                            }),
+                        )),
                     ),
             )
     }
 
-    fn render_create_lo_modal(
+    // -----------------------------------------------------------------------
+    // Tab 2: Create Logistics Object
+    // -----------------------------------------------------------------------
+    fn render_tab_create(
         &self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
-        let reg = &self.ontology;
-        let filter = self.modal_forms.create_lo_filter.read(cx).text().to_lowercase();
-        let classes: Vec<_> = reg
+        let filter = self
+            .modal_forms
+            .create_lo_filter
+            .read(cx)
+            .text()
+            .to_lowercase();
+        let classes: Vec<_> = self
+            .ontology
             .logistics_object_classes()
             .into_iter()
             .filter(|c| filter.is_empty() || c.local_name.to_lowercase().contains(&filter))
-            .take(24)
+            .take(30)
             .collect();
         let servers = self.config.servers.clone();
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.modal_forms.create_lo_filter.clone())
+        card(theme)
+            .child(section_header(
+                theme,
+                "Choose Logistics Object Class",
+                "Includes all classes from your active ONE Record & custom extension ontologies.",
+            ))
+            .child(field(
+                theme,
+                "Filter Classes",
+                self.modal_forms.create_lo_filter.clone(),
+            ))
+            .child(
+                muted_box(theme).child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(classes.into_iter().map(|c| {
+                            let name = c.local_name.clone();
+                            let active = self.modal_forms.create_lo_class == name;
+                            button(
+                                gpui::ElementId::Name(format!("cls-{name}").into()),
+                                name.clone(),
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Outline
+                                },
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.modal_forms.create_lo_class = name.clone();
+                                    cx.notify();
+                                }),
+                            )
+                        })),
+                ),
+            )
+            .child(separator(theme))
+            .child(section_header(
+                theme,
+                "Target Server",
+                "Select which configured ONE Record server will host the new object.",
+            ))
+            .when(servers.is_empty(), |el| {
+                el.child(empty_state(
+                    theme,
+                    "No servers available",
+                    "Switch to the Servers tab first to add a connection.",
+                ))
+            })
             .child(
                 div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
                     .flex()
                     .flex_wrap()
-                    .gap_1p5()
-                    .children(classes.into_iter().map(|c| {
-                        let name = c.local_name.clone();
-                        let active = self.modal_forms.create_lo_class == name;
-                        div()
-                            .id(gpui::ElementId::Name(format!("cls-{name}").into()))
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(if active {
-                                theme.accent_hover
+                    .gap_2()
+                    .children(servers.into_iter().map(|s| {
+                        let sid = s.id;
+                        let active = self.modal_forms.create_lo_server_id == Some(sid);
+                        button(
+                            gpui::ElementId::Name(format!("csrv-{sid}").into()),
+                            s.org_name,
+                            if active {
+                                ButtonVariant::Primary
                             } else {
-                                theme.card_bg
-                            })
-                            .text_color(if active {
-                                rgb(0xffffff)
-                            } else {
-                                theme.text_primary
-                            })
-                            .text_xs()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.modal_forms.create_lo_class = name.clone();
+                                ButtonVariant::Outline
+                            },
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.modal_forms.create_lo_server_id = Some(sid);
                                 cx.notify();
-                            }))
-                            .child(c.local_name.clone())
+                            }),
+                        )
                     })),
             )
             .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_xs().font_weight(gpui::FontWeight::BOLD).child("Target Server"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(servers.into_iter().map(|s| {
-                                let sid = s.id;
-                                let active = self.modal_forms.create_lo_server_id == Some(sid);
-                                div()
-                                    .id(gpui::ElementId::Name(format!("csrv-{sid}").into()))
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .bg(if active {
-                                        theme.accent_hover
-                                    } else {
-                                        theme.card_bg
-                                    })
-                                    .text_color(if active {
-                                        rgb(0xffffff)
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.modal_forms.create_lo_server_id = Some(sid);
-                                        cx.notify();
-                                    }))
-                                    .child(s.org_name)
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("submit-create-lo")
-                    .cursor_pointer()
-                    .w_full()
-                    .py_2()
-                    .rounded_full()
-                    .bg(theme.accent)
-                    .hover(|s| s.bg(theme.accent_hover))
-                    .text_color(rgb(0xffffff))
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
+                div().flex().justify_end().child(button(
+                    "submit-create-lo",
+                    format!("Create cargo:{}", self.modal_forms.create_lo_class),
+                    ButtonVariant::Primary,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
                         this.submit_create_lo(cx);
-                    }))
-                    .child(format!("Create cargo:{}", self.modal_forms.create_lo_class)),
+                    }),
+                )),
             )
     }
 
-    fn render_events_modal(
+    // -----------------------------------------------------------------------
+    // Tab 3: Logistics Events & API 2.3.0 Bulk Events
+    // -----------------------------------------------------------------------
+    fn render_tab_events(
         &self,
-        target_uris: Vec<String>,
-        is_bulk: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
+        let selected_multi: Vec<String> = self.hub.selected_nodes.iter().cloned().collect();
+        let is_bulk = selected_multi.len() > 1;
+        let target_uris: Vec<String> = if is_bulk {
+            selected_multi
+        } else {
+            self.hub
+                .selected_lo_uri
+                .clone()
+                .map(|u| vec![u])
+                .unwrap_or_default()
+        };
         let events = self.hub.events.clone();
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .when(!is_bulk, |el| {
                 el.child(
-                    div()
-                        .p_3()
-                        .rounded_2xl()
-                        .bg(theme.modal_section_bg)
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(format!("Recorded Events ({})", events.len())),
-                        )
+                    card(theme)
+                        .child(section_header(
+                            theme,
+                            format!("Recorded Events ({})", events.len()),
+                            self.hub
+                                .selected_lo_uri
+                                .clone()
+                                .unwrap_or_else(|| "Select a card on the canvas to inspect its events".into()),
+                        ))
                         .when(events.is_empty(), |e| {
-                            e.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .child("No events recorded for this Logistics Object yet."),
-                            )
+                            e.child(empty_state(
+                                theme,
+                                "No events loaded",
+                                "Click Events on any Logistics Object card, or post a new event below.",
+                            ))
                         })
-                        .children(events.into_iter().take(12).map(|ev| {
-                            div()
-                                .p_2()
-                                .rounded_xl()
-                                .bg(theme.card_bg)
-                                .flex()
-                                .justify_between()
-                                .text_xs()
-                                .child(format!(
-                                    "[{}] {} ({})",
-                                    ev.event_type,
-                                    ev.event_name.unwrap_or_default(),
-                                    ev.event_code.unwrap_or_default()
-                                ))
-                                .child(ev.event_date.unwrap_or_default())
+                        .children(events.into_iter().take(10).map(|ev| {
+                            muted_box(theme).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(badge(ev.event_type, BadgeVariant::Accent, theme))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .child(ev.event_name.unwrap_or_default()),
+                                            )
+                                            .when_some(ev.event_code, |c_el, code| {
+                                                c_el.child(badge(code, BadgeVariant::Secondary, theme))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_muted)
+                                            .child(ev.event_date.unwrap_or_default()),
+                                    ),
+                            )
                         })),
                 )
             })
-            // Create Event / StatusUpdateEvent Form
             .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                card(theme)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(if is_bulk {
-                                        format!("Create Bulk Event for {} LOs (API 2.3.0)", target_uris.len())
-                                    } else {
-                                        "Create New Logistics Event".to_string()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("toggle-sue")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(if self.modal_forms.event_is_status_update {
-                                        theme.accent_hover
-                                    } else {
-                                        theme.pill_bg
-                                    })
-                                    .text_color(if self.modal_forms.event_is_status_update {
-                                        rgb(0xffffff)
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.modal_forms.event_is_status_update =
-                                            !this.modal_forms.event_is_status_update;
-                                        cx.notify();
-                                    }))
-                                    .child(if self.modal_forms.event_is_status_update {
-                                        "cargo:StatusUpdateEvent (3.3.0)"
-                                    } else {
-                                        "cargo:LogisticsEvent"
-                                    }),
-                            ),
+                            .child(section_header(
+                                theme,
+                                if is_bulk {
+                                    format!("Post Bulk Logistics Event ({} selected LOs)", target_uris.len())
+                                } else {
+                                    "Post New Logistics Event".to_string()
+                                },
+                                "Supports standard LogisticsEvent and Cargo 3.3.0 StatusUpdateEvent.",
+                            ))
+                            .child(switch_row(
+                                "toggle-sue",
+                                "StatusUpdateEvent (3.3.0)",
+                                self.modal_forms.event_is_status_update,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.modal_forms.event_is_status_update =
+                                        !this.modal_forms.event_is_status_update;
+                                    cx.notify();
+                                }),
+                            )),
                     )
                     .child(
                         div()
                             .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(self.modal_forms.event_name.clone()))
-                            .child(div().flex_1().child(self.modal_forms.event_code.clone())),
+                            .gap_3()
+                            .child(div().flex_1().child(field(
+                                theme,
+                                "Event Name",
+                                self.modal_forms.event_name.clone(),
+                            )))
+                            .child(div().flex_1().child(field(
+                                theme,
+                                "Event Code (e.g. DEP, RCF, DLV)",
+                                self.modal_forms.event_code.clone(),
+                            ))),
                     )
-                    .child(self.modal_forms.event_org_uri.clone())
+                    .child(field(
+                        theme,
+                        "Recording Organization URI (optional)",
+                        self.modal_forms.event_org_uri.clone(),
+                    ))
                     .when(self.modal_forms.event_is_status_update, |el| {
                         el.child(
                             div()
                                 .flex()
-                                .gap_2()
-                                .child(div().flex_1().child(self.modal_forms.event_piece_count.clone()))
-                                .child(div().flex_1().child(self.modal_forms.event_tm_ref.clone())),
+                                .gap_3()
+                                .child(div().flex_1().child(field(
+                                    theme,
+                                    "Recorded Piece Count",
+                                    self.modal_forms.event_piece_count.clone(),
+                                )))
+                                .child(div().flex_1().child(field(
+                                    theme,
+                                    "Transport Movement Reference",
+                                    self.modal_forms.event_tm_ref.clone(),
+                                ))),
                         )
                     })
                     .child(
-                        div()
-                            .id("submit-event-btn")
-                            .cursor_pointer()
-                            .w_full()
-                            .py_2()
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .hover(|s| s.bg(theme.accent_hover))
-                            .text_color(rgb(0xffffff))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        div().flex().justify_end().child(button(
+                            "submit-event-btn",
+                            if is_bulk {
+                                "Send Bulk Event (API 2.3.0)"
+                            } else {
+                                "Post Event"
+                            },
+                            ButtonVariant::Primary,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
                                 this.submit_logistics_event(target_uris.clone(), cx);
-                            }))
-                            .child(if is_bulk { "Send Bulk Event" } else { "Add Event" }),
+                            }),
+                        )),
                     ),
             )
     }
 
-    fn render_hub_modal(
+    // -----------------------------------------------------------------------
+    // Tab 4: Unified History (Live Diff Feed, Selected Item Snapshots, Server Audit Trail)
+    // -----------------------------------------------------------------------
+    fn render_tab_history(
         &self,
-        active_tab: HubTab,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
-        let tabs = [
-            (HubTab::ActionRequests, "Action Requests"),
-            (HubTab::AuditTrail, "Audit Trail"),
-            (HubTab::Subscriptions, "Subscriptions"),
-            (HubTab::AccessDelegations, "Access Delegations"),
-            (HubTab::Verifications, "Verifications (2.3)"),
-        ];
+        let mode = self.history_mode;
+        let selected_uri = self.hub.selected_lo_uri.clone();
+
+        let sub_tabs = tabs_list(
+            theme,
+            vec![
+                tab_trigger(
+                    "hist-sub-all",
+                    format!("Live Feed ({})", self.hub.history_feed.len()),
+                    mode == HistoryViewMode::AllOpenData,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.history_mode = HistoryViewMode::AllOpenData;
+                        cx.notify();
+                    }),
+                ),
+                tab_trigger(
+                    "hist-sub-sel",
+                    "Selected Item",
+                    mode == HistoryViewMode::SelectedItem,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.history_mode = HistoryViewMode::SelectedItem;
+                        cx.notify();
+                    }),
+                ),
+                tab_trigger(
+                    "hist-sub-audit",
+                    "Server Audit Trail (?at=)",
+                    mode == HistoryViewMode::ServerAuditTrail,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.history_mode = HistoryViewMode::ServerAuditTrail;
+                        if let Some(u) = this.hub.selected_lo_uri.clone() {
+                            this.load_audit_trail(u, cx);
+                        }
+                        cx.notify();
+                    }),
+                ),
+            ],
+        );
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            // Tab Bar
+            .gap_4()
             .child(
                 div()
                     .flex()
-                    .gap_1p5()
-                    .children(tabs.into_iter().map(|(tab, label)| {
-                        let active = tab == active_tab;
-                        div()
-                            .id(gpui::ElementId::Name(format!("hub-{:?}", tab).into()))
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_full()
-                            .bg(if active {
-                                theme.accent_hover
-                            } else {
-                                theme.modal_section_bg
-                            })
-                            .text_color(if active {
-                                rgb(0xffffff)
-                            } else {
-                                theme.text_primary
-                            })
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_modal = ActiveModal::OneRecordHub { tab };
-                                cx.notify();
-                            }))
-                            .child(label)
-                    })),
+                    .items_center()
+                    .justify_between()
+                    .child(sub_tabs)
+                    .child(switch_row(
+                        "hist-live-watch",
+                        "Live Watch (8s poll)",
+                        self.hub.live_watch_enabled,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_live_watch(cx);
+                        }),
+                    )),
             )
-            // Tab Body
-            .child(match active_tab {
-                HubTab::ActionRequests => {
-                    let reqs = self.hub.action_requests.clone();
+            .child(match mode {
+                HistoryViewMode::AllOpenData | HistoryViewMode::SelectedItem => {
+                    let selected_only = mode == HistoryViewMode::SelectedItem;
+                    let entries: Vec<_> = self
+                        .hub
+                        .history_feed
+                        .iter()
+                        .filter(|e| {
+                            !selected_only || selected_uri.as_deref() == Some(e.lo_uri.as_str())
+                        })
+                        .cloned()
+                        .collect();
+                    let snapshots = selected_uri
+                        .as_deref()
+                        .and_then(|u| self.nodes.get(u))
+                        .map(|n| n.snapshots.clone())
+                        .unwrap_or_default();
+
                     div()
-                        .p_3()
-                        .rounded_2xl()
-                        .bg(theme.modal_section_bg)
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_4()
                         .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(div().flex_1().child(self.modal_forms.action_req_uri_input.clone()))
-                                .child(
-                                    div()
-                                        .id("inspect-ar-btn")
-                                        .cursor_pointer()
-                                        .px_4()
-                                        .py_1p5()
-                                        .rounded_full()
-                                        .bg(theme.accent)
-                                        .text_color(rgb(0xffffff))
-                                        .text_xs()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let u = this
-                                                .modal_forms
-                                                .action_req_uri_input
-                                                .read(cx)
-                                                .text()
-                                                .trim()
-                                                .to_string();
-                                            if !u.is_empty() {
-                                                this.inspect_action_request(u, cx);
-                                            }
+                            card(theme)
+                                .child(section_header(
+                                    theme,
+                                    format!("Detected Field Changes ({})", entries.len()),
+                                    "Live field-level diffs captured as open objects update.",
+                                ))
+                                .when(entries.is_empty(), |el| {
+                                    el.child(empty_state(
+                                        theme,
+                                        "No live changes recorded yet",
+                                        "Enable Live Watch or reload any open card to capture field diffs.",
+                                    ))
+                                })
+                                .children(entries.into_iter().take(10).map(|entry| {
+                                    muted_box(theme)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(badge(
+                                                            entry.lo_type.clone(),
+                                                            BadgeVariant::Accent,
+                                                            theme,
+                                                        ))
+                                                        .child(badge(
+                                                            entry.source.label(),
+                                                            BadgeVariant::Secondary,
+                                                            theme,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.text_muted)
+                                                                .child(format!(
+                                                                    "rv. {} → {}",
+                                                                    entry
+                                                                        .from_revision
+                                                                        .map(|r| r.to_string())
+                                                                        .unwrap_or_else(|| "?".into()),
+                                                                    entry
+                                                                        .to_revision
+                                                                        .map(|r| r.to_string())
+                                                                        .unwrap_or_else(|| "?".into()),
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.text_muted)
+                                                        .child(
+                                                            entry
+                                                                .timestamp
+                                                                .format("%H:%M:%S UTC")
+                                                                .to_string(),
+                                                        ),
+                                                ),
+                                        )
+                                        .children(entry.diffs.into_iter().take(6).map(|d| {
+                                            let (sym, variant, detail) = match d.kind {
+                                                FieldDiffKind::Added => (
+                                                    "+",
+                                                    BadgeVariant::Success,
+                                                    format!(
+                                                        "{} = {}",
+                                                        d.label,
+                                                        d.new_value.unwrap_or_default()
+                                                    ),
+                                                ),
+                                                FieldDiffKind::Modified => (
+                                                    "~",
+                                                    BadgeVariant::Warning,
+                                                    format!(
+                                                        "{}: {} → {}",
+                                                        d.label,
+                                                        d.old_value.unwrap_or_default(),
+                                                        d.new_value.unwrap_or_default()
+                                                    ),
+                                                ),
+                                                FieldDiffKind::Removed => (
+                                                    "-",
+                                                    BadgeVariant::Destructive,
+                                                    format!(
+                                                        "{} (was {})",
+                                                        d.label,
+                                                        d.old_value.unwrap_or_default()
+                                                    ),
+                                                ),
+                                            };
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .text_xs()
+                                                .child(badge(sym, variant, theme))
+                                                .child(detail)
                                         }))
-                                        .child("Inspect"),
-                                ),
+                                })),
                         )
-                        .children(reqs.into_iter().take(10).map(|ar| {
-                            let u1 = ar.uri.clone();
-                            let u2 = ar.uri.clone();
-                            let u3 = ar.uri.clone();
-                            div()
-                                .p_2()
-                                .rounded_xl()
-                                .bg(theme.card_bg)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .text_xs()
-                                        .child(format!(
-                                            "{} · {:?}",
-                                            ar.request_type, ar.status
-                                        ))
-                                        .child(ar.uri.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_1()
-                                        .child(
+                        .when(selected_only && !snapshots.is_empty(), |el| {
+                            el.child(
+                                card(theme)
+                                    .child(section_header(
+                                        theme,
+                                        format!("Captured Local Snapshots ({})", snapshots.len()),
+                                        selected_uri.clone().unwrap_or_default(),
+                                    ))
+                                    .children(snapshots.into_iter().take(8).map(|snap| {
+                                        muted_box(theme).child(
                                             div()
-                                                .id(gpui::ElementId::Name(format!("acc-{}", ar.uri).into()))
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_full()
-                                                .bg(theme.success)
-                                                .text_color(rgb(0xffffff))
+                                                .flex()
+                                                .justify_between()
                                                 .text_xs()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.decide_action_request(
-                                                        u1.clone(),
-                                                        Some(RequestStatus::RequestAccepted),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("Accept"),
+                                                .child(format!(
+                                                    "rv. {} · {} properties",
+                                                    snap.revision
+                                                        .map(|r| r.to_string())
+                                                        .unwrap_or_else(|| "?".into()),
+                                                    snap.rows.len()
+                                                ))
+                                                .child(
+                                                    snap.captured_at
+                                                        .format("%Y-%m-%d %H:%M:%S UTC")
+                                                        .to_string(),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .id(gpui::ElementId::Name(format!("rej-{}", ar.uri).into()))
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_full()
-                                                .bg(theme.danger)
-                                                .text_color(rgb(0xffffff))
-                                                .text_xs()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.decide_action_request(
-                                                        u2.clone(),
-                                                        Some(RequestStatus::RequestRejected),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("Reject"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(gpui::ElementId::Name(format!("rvk-{}", ar.uri).into()))
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_full()
-                                                .bg(theme.warning)
-                                                .text_color(rgb(0xffffff))
-                                                .text_xs()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.decide_action_request(u3.clone(), None, cx);
-                                                }))
-                                                .child("Revoke"),
-                                        ),
-                                )
-                        }))
+                                    })),
+                            )
+                        })
                         .into_any_element()
                 }
-                HubTab::AuditTrail => {
+                HistoryViewMode::ServerAuditTrail => {
                     let trail = self.hub.audit_trail.clone();
-                    let lo_uri = self.hub.selected_lo_uri.clone();
-                    div()
-                        .p_3()
-                        .rounded_2xl()
-                        .bg(theme.modal_section_bg)
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(format!(
-                                    "Audit Trail for: {}",
-                                    lo_uri.as_deref().unwrap_or("(click Audit Trail on any card)")
-                                )),
-                        )
+                    card(theme)
+                        .child(section_header(
+                            theme,
+                            "Server Audit Trail & Time-Travel",
+                            selected_uri
+                                .as_deref()
+                                .unwrap_or("Select a card on the canvas to load its /audit-trail"),
+                        ))
+                        .when(trail.is_none(), |el| {
+                            el.child(empty_state(
+                                theme,
+                                "No Audit Trail loaded",
+                                "Click Audit on any Logistics Object card to fetch its historical revisions.",
+                            ))
+                        })
                         .when_some(trail, |el, t| {
                             el.children(t.action_requests.into_iter().take(12).map(|ar| {
                                 let ts = ar.requested_at.clone();
-                                let target_lo = lo_uri.clone();
-                                div()
-                                    .p_2()
-                                    .rounded_xl()
-                                    .bg(theme.card_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(format!(
-                                        "rv. {} · {} · {:?}",
-                                        ar.revision.map(|r| r.to_string()).unwrap_or_else(|| "?".into()),
-                                        ar.description.unwrap_or(ar.request_type),
-                                        ar.status
-                                    ))
-                                    .when_some(ts, |r_el, timestamp| {
-                                        r_el.child(
+                                let target_lo = selected_uri.clone();
+                                muted_box(theme).child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
                                             div()
-                                                .id(gpui::ElementId::Name(
-                                                    format!("at-{timestamp}").into(),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(badge(
+                                                    format!(
+                                                        "rv. {}",
+                                                        ar.revision
+                                                            .map(|r| r.to_string())
+                                                            .unwrap_or_else(|| "?".into())
+                                                    ),
+                                                    BadgeVariant::Secondary,
+                                                    theme,
                                                 ))
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_full()
-                                                .bg(theme.accent)
-                                                .text_color(rgb(0xffffff))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .child(ar.description.unwrap_or(ar.request_type)),
+                                                ),
+                                        )
+                                        .when_some(ts, |r_el, timestamp| {
+                                            r_el.child(button(
+                                                gpui::ElementId::Name(
+                                                    format!("at-{timestamp}").into(),
+                                                ),
+                                                "Time-Travel (?at=)",
+                                                ButtonVariant::Outline,
+                                                theme,
+                                                cx.listener(move |this, _, _, cx| {
                                                     if let Some(ref u) = target_lo {
-                                                        this.active_modal = ActiveModal::None;
+                                                        this.active_menu = None;
                                                         this.fetch_lo(
                                                             u.clone(),
                                                             Some(timestamp.clone()),
                                                             cx,
                                                         );
                                                     }
-                                                }))
-                                                .child("Time-Travel (?at=)"),
-                                        )
-                                    })
+                                                }),
+                                            ))
+                                        }),
+                                )
                             }))
                         })
                         .into_any_element()
                 }
-                HubTab::Subscriptions => div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.modal_forms.sub_subscriber_uri.clone())
-                    .child(self.modal_forms.sub_topic.clone())
-                    .child(
-                        div()
-                            .id("submit-sub-btn")
-                            .cursor_pointer()
-                            .py_2()
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .text_color(rgb(0xffffff))
-                            .text_xs()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_subscription(cx);
-                            }))
-                            .child("POST /subscriptions"),
-                    )
-                    .into_any_element(),
-                HubTab::AccessDelegations => div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.modal_forms.del_lo_uri.clone())
-                    .child(self.modal_forms.del_partner_uri.clone())
-                    .child(self.modal_forms.del_desc.clone())
-                    .child(
-                        div()
-                            .id("submit-del-btn")
-                            .cursor_pointer()
-                            .py_2()
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .text_color(rgb(0xffffff))
-                            .text_xs()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_access_delegation(cx);
-                            }))
-                            .child("POST /access-delegations"),
-                    )
-                    .into_any_element(),
-                HubTab::Verifications => div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.modal_forms.ver_lo_uri.clone())
-                    .child(self.modal_forms.ver_desc.clone())
-                    .child(
-                        div()
-                            .id("submit-ver-btn")
-                            .cursor_pointer()
-                            .py_2()
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .text_color(rgb(0xffffff))
-                            .text_xs()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_verification(cx);
-                            }))
-                            .child("POST /verification-requests"),
-                    )
-                    .into_any_element(),
             })
     }
 
-    fn render_history_modal(
+    // -----------------------------------------------------------------------
+    // Tab 5: ONE Record 2.3.0 Workflows (Action Requests, Subscriptions, Delegations, Verifications)
+    // -----------------------------------------------------------------------
+    fn render_tab_workflows(
         &self,
-        selected_only: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
-        let selected_uri = self.hub.selected_lo_uri.clone();
-        let entries: Vec<_> = self
-            .hub
-            .history_feed
-            .iter()
-            .filter(|e| {
-                !selected_only || selected_uri.as_deref() == Some(e.lo_uri.as_str())
-            })
-            .cloned()
-            .collect();
+        let active = self.workflow_tab;
 
-        let snapshots = selected_uri
-            .as_deref()
-            .and_then(|u| self.nodes.get(u))
-            .map(|n| n.snapshots.clone())
-            .unwrap_or_default();
+        let sub_tabs = tabs_list(
+            theme,
+            vec![
+                tab_trigger(
+                    "wf-ar",
+                    format!("Action Requests ({})", self.hub.action_requests.len()),
+                    active == WorkflowSubTab::ActionRequests,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_tab = WorkflowSubTab::ActionRequests;
+                        cx.notify();
+                    }),
+                ),
+                tab_trigger(
+                    "wf-sub",
+                    "Subscriptions",
+                    active == WorkflowSubTab::Subscriptions,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_tab = WorkflowSubTab::Subscriptions;
+                        cx.notify();
+                    }),
+                ),
+                tab_trigger(
+                    "wf-del",
+                    "Access Delegations",
+                    active == WorkflowSubTab::AccessDelegations,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_tab = WorkflowSubTab::AccessDelegations;
+                        cx.notify();
+                    }),
+                ),
+                tab_trigger(
+                    "wf-ver",
+                    "Verifications (2.3)",
+                    active == WorkflowSubTab::Verifications,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_tab = WorkflowSubTab::Verifications;
+                        cx.notify();
+                    }),
+                ),
+            ],
+        );
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            // Filter Tabs + Live Watch toggle
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("hist-tab-all")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(if !selected_only {
-                                        theme.accent_hover
-                                    } else {
-                                        theme.modal_section_bg
-                                    })
-                                    .text_color(if !selected_only {
-                                        rgb(0xffffff)
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_modal = ActiveModal::History {
-                                            selected_only: false,
-                                        };
-                                        cx.notify();
-                                    }))
-                                    .child(format!(
-                                        "All Open Data ({})",
-                                        self.hub.history_feed.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("hist-tab-sel")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(if selected_only {
-                                        theme.accent_hover
-                                    } else {
-                                        theme.modal_section_bg
-                                    })
-                                    .text_color(if selected_only {
-                                        rgb(0xffffff)
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_modal = ActiveModal::History {
-                                            selected_only: true,
-                                        };
-                                        cx.notify();
-                                    }))
-                                    .child("Selected Item"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("hist-toggle-watch")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(if self.hub.live_watch_enabled {
-                                theme.success
-                            } else {
-                                theme.pill_bg
-                            })
-                            .text_color(if self.hub.live_watch_enabled {
-                                rgb(0xffffff)
-                            } else {
-                                theme.text_primary
-                            })
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_live_watch(cx);
-                            }))
-                            .child(if self.hub.live_watch_enabled {
-                                "● Live Watch Active"
-                            } else {
-                                "Enable Live Watch"
-                            }),
-                    ),
-            )
-            // Live Change Feed with exact field-by-field diffs
-            .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(format!("Detected Changes ({})", entries.len())),
-                    )
-                    .when(entries.is_empty(), |el| {
-                        el.child(
+            .gap_4()
+            .child(sub_tabs)
+            .child(match active {
+                WorkflowSubTab::ActionRequests => {
+                    let reqs = self.hub.action_requests.clone();
+                    card(theme)
+                        .child(section_header(
+                            theme,
+                            "Action Requests Inbox",
+                            "Inspect, accept, reject, or revoke ChangeRequests, SubscriptionRequests, and more.",
+                        ))
+                        .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child("No live changes detected yet. Enable Live Watch or reload any open Logistics Object to capture field diffs automatically."),
+                                .flex()
+                                .items_end()
+                                .gap_2()
+                                .child(div().flex_1().child(field(
+                                    theme,
+                                    "ActionRequest URI",
+                                    self.modal_forms.action_req_uri_input.clone(),
+                                )))
+                                .child(button(
+                                    "inspect-ar-btn",
+                                    "Inspect",
+                                    ButtonVariant::Primary,
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        let u = this
+                                            .modal_forms
+                                            .action_req_uri_input
+                                            .read(cx)
+                                            .text()
+                                            .trim()
+                                            .to_string();
+                                        if !u.is_empty() {
+                                            this.inspect_action_request(u, cx);
+                                        }
+                                    }),
+                                )),
                         )
-                    })
-                    .children(entries.into_iter().take(12).map(|entry| {
-                        div()
-                            .p_2()
-                            .rounded_xl()
-                            .bg(theme.card_bg)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(format!(
-                                        "{} · {} (rv. {} → {})",
-                                        entry.lo_type,
-                                        entry.source.label(),
-                                        entry
-                                            .from_revision
-                                            .map(|r| r.to_string())
-                                            .unwrap_or_else(|| "?".into()),
-                                        entry
-                                            .to_revision
-                                            .map(|r| r.to_string())
-                                            .unwrap_or_else(|| "?".into()),
-                                    ))
-                                    .child(entry.timestamp.format("%H:%M:%S UTC").to_string()),
-                            )
-                            .children(entry.diffs.into_iter().take(6).map(|d| {
-                                let (badge, color, detail) = match d.kind {
-                                    FieldDiffKind::Added => (
-                                        "+",
-                                        theme.success,
-                                        format!("{} = {}", d.label, d.new_value.unwrap_or_default()),
-                                    ),
-                                    FieldDiffKind::Modified => (
-                                        "~",
-                                        theme.warning,
-                                        format!(
-                                            "{}: {} → {}",
-                                            d.label,
-                                            d.old_value.unwrap_or_default(),
-                                            d.new_value.unwrap_or_default()
-                                        ),
-                                    ),
-                                    FieldDiffKind::Removed => (
-                                        "-",
-                                        theme.danger,
-                                        format!("{} (was {})", d.label, d.old_value.unwrap_or_default()),
-                                    ),
-                                };
+                        .when(reqs.is_empty(), |el| {
+                            el.child(empty_state(
+                                theme,
+                                "No Action Requests tracked",
+                                "Submit a PATCH on a card or paste an ActionRequest URI above.",
+                            ))
+                        })
+                        .children(reqs.into_iter().take(10).map(|ar| {
+                            let u1 = ar.uri.clone();
+                            let u2 = ar.uri.clone();
+                            let u3 = ar.uri.clone();
+                            muted_box(theme).child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
+                                    .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .bg(color)
-                                            .text_color(rgb(0xffffff))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .child(badge),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(badge(
+                                                        ar.request_type,
+                                                        BadgeVariant::Accent,
+                                                        theme,
+                                                    ))
+                                                    .child(badge(
+                                                        format!("{:?}", ar.status),
+                                                        BadgeVariant::Secondary,
+                                                        theme,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(ar.uri.clone()),
+                                            ),
                                     )
-                                    .child(detail)
-                            }))
-                    })),
-            )
-            // Selected Item Snapshots Timeline
-            .when(selected_only && !snapshots.is_empty(), |el| {
-                el.child(
-                    div()
-                        .p_3()
-                        .rounded_2xl()
-                        .bg(theme.modal_section_bg)
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(format!("Captured Snapshots ({})", snapshots.len())),
-                        )
-                        .children(snapshots.into_iter().take(8).map(|snap| {
-                            div()
-                                .p_1p5()
-                                .rounded_xl()
-                                .bg(theme.card_bg)
-                                .flex()
-                                .justify_between()
-                                .text_xs()
-                                .child(format!(
-                                    "rv. {} · {} properties",
-                                    snap.revision
-                                        .map(|r| r.to_string())
-                                        .unwrap_or_else(|| "?".into()),
-                                    snap.rows.len()
-                                ))
-                                .child(snap.captured_at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-                        })),
-                )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1p5()
+                                            .child(button(
+                                                gpui::ElementId::Name(
+                                                    format!("acc-{}", ar.uri).into(),
+                                                ),
+                                                "Accept",
+                                                ButtonVariant::Success,
+                                                theme,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.decide_action_request(
+                                                        u1.clone(),
+                                                        Some(RequestStatus::RequestAccepted),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(button(
+                                                gpui::ElementId::Name(
+                                                    format!("rej-{}", ar.uri).into(),
+                                                ),
+                                                "Reject",
+                                                ButtonVariant::Destructive,
+                                                theme,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.decide_action_request(
+                                                        u2.clone(),
+                                                        Some(RequestStatus::RequestRejected),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(button(
+                                                gpui::ElementId::Name(
+                                                    format!("rvk-{}", ar.uri).into(),
+                                                ),
+                                                "Revoke",
+                                                ButtonVariant::Outline,
+                                                theme,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.decide_action_request(u3.clone(), None, cx);
+                                                }),
+                                            )),
+                                    ),
+                            )
+                        }))
+                        .into_any_element()
+                }
+                WorkflowSubTab::Subscriptions => card(theme)
+                    .child(section_header(
+                        theme,
+                        "Create Pub/Sub Subscription",
+                        "Register interest in a Logistics Object URI or Cargo class via POST /subscriptions.",
+                    ))
+                    .child(field(
+                        theme,
+                        "Subscriber Callback Base URI",
+                        self.modal_forms.sub_subscriber_uri.clone(),
+                    ))
+                    .child(field(
+                        theme,
+                        "Topic (LO URI or cargo:Shipment)",
+                        self.modal_forms.sub_topic.clone(),
+                    ))
+                    .child(div().flex().justify_end().child(button(
+                        "submit-sub-btn",
+                        "Create Subscription",
+                        ButtonVariant::Primary,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_subscription(cx);
+                        }),
+                    )))
+                    .into_any_element(),
+                WorkflowSubTab::AccessDelegations => card(theme)
+                    .child(section_header(
+                        theme,
+                        "Delegate Data Access",
+                        "Grant a downstream partner read/patch/event permissions via POST /access-delegations.",
+                    ))
+                    .child(field(
+                        theme,
+                        "Target Logistics Object URI",
+                        self.modal_forms.del_lo_uri.clone(),
+                    ))
+                    .child(field(
+                        theme,
+                        "Partner Organization / Agent URI",
+                        self.modal_forms.del_partner_uri.clone(),
+                    ))
+                    .child(field(
+                        theme,
+                        "Description",
+                        self.modal_forms.del_desc.clone(),
+                    ))
+                    .child(div().flex().justify_end().child(button(
+                        "submit-del-btn",
+                        "Create Access Delegation",
+                        ButtonVariant::Primary,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_access_delegation(cx);
+                        }),
+                    )))
+                    .into_any_element(),
+                WorkflowSubTab::Verifications => card(theme)
+                    .child(section_header(
+                        theme,
+                        "Submit Verification Request (API 2.3.0)",
+                        "Signal verification outcomes or anomalies via POST /verification-requests.",
+                    ))
+                    .child(field(
+                        theme,
+                        "Logistics Object URI",
+                        self.modal_forms.ver_lo_uri.clone(),
+                    ))
+                    .child(field(
+                        theme,
+                        "Verification Note",
+                        self.modal_forms.ver_desc.clone(),
+                    ))
+                    .child(div().flex().justify_end().child(button(
+                        "submit-ver-btn",
+                        "Submit Verification",
+                        ButtonVariant::Primary,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_verification(cx);
+                        }),
+                    )))
+                    .into_any_element(),
             })
     }
 
-    fn render_network_io_modal(
+    // -----------------------------------------------------------------------
+    // Tab 6: Multi-Ontology Selector (All Historic ONE Record Versions + Extensions)
+    // -----------------------------------------------------------------------
+    fn render_tab_ontologies(
         &self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
+
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).child("Save Network JSON"))
+                card(theme)
                     .child(
                         div()
-                            .id("export-network-btn")
-                            .cursor_pointer()
-                            .py_2()
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .text_color(rgb(0xffffff))
-                            .text_sm()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .justify_between()
+                            .child(section_header(
+                                theme,
+                                "IATA ONE Record Standard Versions",
+                                "ONE Record 2026-07 is active by default. Enable multiple versions simultaneously if needed.",
+                            ))
+                            .child(badge(
+                                format!(
+                                    "{} classes · {} properties",
+                                    self.ontology.classes.len(),
+                                    self.ontology.properties.len()
+                                ),
+                                BadgeVariant::Accent,
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(OntologyVersion::ALL.into_iter().map(|ver| {
+                                let enabled = self.config.enabled_ontology_versions.contains(&ver);
+                                button(
+                                    gpui::ElementId::Name(format!("ont-{}", ver.id()).into()),
+                                    if enabled {
+                                        format!("✓ {}", ver.label())
+                                    } else {
+                                        ver.label().to_string()
+                                    },
+                                    if enabled {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Outline
+                                    },
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_ontology_version(ver, cx);
+                                    }),
+                                )
+                            })),
+                    ),
+            )
+            .child(
+                card(theme)
+                    .child(section_header(
+                        theme,
+                        "Custom Extension Ontologies (.ttl)",
+                        "Load internal organization ontologies alongside ONE Record. Classes & properties merge live.",
+                    ))
+                    .children(self.config.custom_ontologies.clone().into_iter().map(|ext| {
+                        let ext_id = ext.id;
+                        muted_box(theme).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(ext.name),
+                                        )
+                                        .child(badge(
+                                            format!("{}:", ext.namespace_prefix),
+                                            BadgeVariant::Secondary,
+                                            theme,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(switch_row(
+                                            gpui::ElementId::Name(format!("tog-ext-{ext_id}").into()),
+                                            if ext.enabled { "Active" } else { "Disabled" },
+                                            ext.enabled,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_custom_ontology(ext_id, cx);
+                                            }),
+                                        ))
+                                        .child(button(
+                                            gpui::ElementId::Name(format!("del-ext-{ext_id}").into()),
+                                            "Remove",
+                                            ButtonVariant::Destructive,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.delete_custom_ontology(ext_id, cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(div().flex_1().child(field(
+                                theme,
+                                "Extension Name",
+                                self.server_form.custom_ont_name.clone(),
+                            )))
+                            .child(div().w(px(140.0)).child(field(
+                                theme,
+                                "Prefix",
+                                self.server_form.custom_ont_prefix.clone(),
+                            ))),
+                    )
+                    .child(field(
+                        theme,
+                        "Turtle (.ttl) Content",
+                        self.server_form.custom_ont_ttl.clone(),
+                    ))
+                    .child(div().flex().justify_end().child(button(
+                        "add-custom-ont-btn",
+                        "Add Extension Ontology",
+                        ButtonVariant::Primary,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.add_custom_ontology(cx);
+                        }),
+                    ))),
+            )
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 7: Workspace (Network Save/Restore, Proxy URL, Appearance)
+    // -----------------------------------------------------------------------
+    fn render_tab_workspace(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                card(theme)
+                    .child(section_header(
+                        theme,
+                        "Proxy & Appearance",
+                        "Requests route via the local CORS/auth proxy by default.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .child(div().flex_1().child(field(
+                                theme,
+                                "Default Proxy Base URL",
+                                self.server_form.proxy_url_input.clone(),
+                            )))
+                            .child(button(
+                                "save-proxy-url-btn",
+                                "Apply Proxy URL",
+                                ButtonVariant::Outline,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let txt = this
+                                        .server_form
+                                        .proxy_url_input
+                                        .read(cx)
+                                        .text()
+                                        .trim()
+                                        .to_string();
+                                    this.config.proxy_url =
+                                        if txt.is_empty() { None } else { Some(txt) };
+                                    this.client
+                                        .token_manager()
+                                        .set_proxy_url(this.config.proxy_url.clone());
+                                    this.persist_config();
+                                    this.show_toast("Proxy URL updated", false, cx);
+                                }),
+                            )),
+                    )
+                    .child(switch_row(
+                        "ws-dark-mode",
+                        "Dark Mode",
+                        self.config.dark_mode,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_theme(cx);
+                        }),
+                    )),
+            )
+            .child(
+                card(theme)
+                    .child(section_header(
+                        theme,
+                        "Save / Restore Canvas Network",
+                        "Export or import canvas layouts (compatible with legacy nf-*.json files).",
+                    ))
+                    .child(
+                        div().flex().gap_2().child(button(
+                            "export-network-btn",
+                            "Copy Network JSON to Clipboard",
+                            ButtonVariant::Secondary,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
                                 let doc = export_canvas_document(
                                     &this.nodes,
                                     &this.edges,
@@ -1591,62 +1653,43 @@ impl NeonePlayApp {
                                 if let Ok(json) = serde_json::to_string_pretty(&doc) {
                                     cx.write_to_clipboard(ClipboardItem::new_string(json));
                                     this.show_toast(
-                                        "Network JSON copied to clipboard (compatible with nf-*.json)",
+                                        "Network JSON copied to clipboard",
                                         false,
                                         cx,
                                     );
                                 }
-                            }))
-                            .child("Copy Network JSON to Clipboard"),
-                    ),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .rounded_2xl()
-                    .bg(theme.modal_section_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Restore Network JSON (supports legacy nf-*.json)"),
+                            }),
+                        )),
                     )
-                    .child(self.modal_forms.network_json_input.clone())
-                    .child(
-                        div()
-                            .id("restore-network-btn")
-                            .cursor_pointer()
-                            .py_2()
-                            .rounded_full()
-                            .bg(theme.accent)
-                            .text_color(rgb(0xffffff))
-                            .text_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let raw = this
-                                    .modal_forms
-                                    .network_json_input
-                                    .read(cx)
-                                    .text()
-                                    .to_string();
-                                match serde_json::from_str::<CanvasDocument>(&raw) {
-                                    Ok(doc) => {
-                                        this.active_modal = ActiveModal::None;
-                                        this.load_canvas_document(doc, cx);
-                                        this.show_toast("Network restored!", false, cx);
-                                    }
-                                    Err(e) => {
-                                        this.show_toast(format!("Invalid JSON: {e}"), true, cx);
-                                    }
+                    .child(field(
+                        theme,
+                        "Paste Network JSON to Restore",
+                        self.modal_forms.network_json_input.clone(),
+                    ))
+                    .child(div().flex().justify_end().child(button(
+                        "restore-network-btn",
+                        "Restore Network",
+                        ButtonVariant::Primary,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            let raw = this
+                                .modal_forms
+                                .network_json_input
+                                .read(cx)
+                                .text()
+                                .to_string();
+                            match serde_json::from_str::<CanvasDocument>(&raw) {
+                                Ok(doc) => {
+                                    this.active_menu = None;
+                                    this.load_canvas_document(doc, cx);
+                                    this.show_toast("Network restored!", false, cx);
                                 }
-                            }))
-                            .child("Restore Network"),
-                    ),
+                                Err(e) => {
+                                    this.show_toast(format!("Invalid JSON: {e}"), true, cx);
+                                }
+                            }
+                        }),
+                    ))),
             )
     }
 }
