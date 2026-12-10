@@ -19,14 +19,21 @@ const PRESET_COLORS: &[&str] = &[
 ];
 
 impl NeonePlayApp {
-    /// Single unified shadcn/ui-styled Menu dialog with ordered, human-intuitive tabs.
+    /// Single unified shadcn/ui-styled Menu dialog with ordered, human-intuitive tabs
+    /// and true 200ms enter, exit, and tab-switch transitions.
     pub fn render_unified_menu(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
-        let active_tab = self.active_menu.unwrap_or(MenuTab::Servers);
+        let is_closing = self.active_menu.is_none() && self.closing_menu.is_some();
+        let active_tab = self
+            .active_menu
+            .or(self.closing_menu)
+            .unwrap_or(MenuTab::Servers);
+        let menu_seq = self.menu_anim_seq;
+        let tab_seq = self.tab_anim_seq;
 
         let top_tabs: Vec<_> = MenuTab::ALL
             .into_iter()
@@ -49,8 +56,7 @@ impl NeonePlayApp {
                     tab == active_tab,
                     theme,
                     cx.listener(move |this, _, _, cx| {
-                        this.active_menu = Some(tab);
-                        cx.notify();
+                        this.switch_menu_tab(tab, cx);
                     }),
                 )
             })
@@ -66,17 +72,24 @@ impl NeonePlayApp {
             MenuTab::Workspace => self.render_tab_workspace(window, cx).into_any_element(),
         };
 
-        // Backdrop + fixed-size centered shadcn Dialog shell (always 920x680, scrollable body, 200ms transitions)
+        // Backdrop + fixed-size centered shadcn Dialog shell (always 920x680, scrollable body, 200ms enter & exit)
         div()
             .id("unified-menu-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x09090b80))
+            .bg(rgba(0x09090b88))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menu(cx);
+                }),
+            )
             .child(
                 div()
+                    .id("unified-menu-dialog-frame")
                     .w(px(920.0))
                     .h(px(680.0))
                     .rounded_xl()
@@ -88,6 +101,9 @@ impl NeonePlayApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     // Dialog Header
                     .child(
                         div()
@@ -128,8 +144,7 @@ impl NeonePlayApp {
                                         ButtonVariant::Ghost,
                                         theme,
                                         cx.listener(|this, _, _, cx| {
-                                            this.active_menu = None;
-                                            cx.notify();
+                                            this.close_menu(cx);
                                         }),
                                     )),
                             )
@@ -137,7 +152,7 @@ impl NeonePlayApp {
                             .child(tabs_list(theme, top_tabs)),
                     )
                     .child(separator(theme))
-                    // Scrollable Tab Content Area (fixed modal height -> smooth vertical scroll on overflow + 200ms tab transition)
+                    // Scrollable Tab Content Area (fixed modal height -> smooth vertical scroll + 200ms tab transition)
                     .child(
                         div()
                             .id("unified-menu-scroll-body")
@@ -150,27 +165,33 @@ impl NeonePlayApp {
                                     .w_full()
                                     .flex()
                                     .flex_col()
-                                    .gap_4()
+                                    .gap_5()
                                     .child(body)
                                     .with_animation(
                                         gpui::ElementId::Name(
-                                            format!("tab-anim-{:?}", active_tab).into(),
+                                            format!("tab-anim-{tab_seq}").into(),
                                         ),
                                         transition_200ms(),
-                                        |el, t| el.opacity(t).mt(px((1.0 - t) * 6.0)),
+                                        |el, t| el.opacity(t).mt(px((1.0 - t) * 10.0)),
                                     ),
                             ),
                     )
                     .with_animation(
-                        "unified-menu-open-anim",
+                        gpui::ElementId::Name(format!("menu-dialog-anim-{menu_seq}").into()),
                         transition_200ms(),
-                        |el, t| el.opacity(t).mt(px((1.0 - t) * 10.0)),
+                        move |el, t| {
+                            let progress = if is_closing { 1.0 - t } else { t };
+                            el.opacity(progress).mt(px((1.0 - progress) * 16.0))
+                        },
                     ),
             )
             .with_animation(
-                "unified-menu-backdrop-anim",
+                gpui::ElementId::Name(format!("menu-backdrop-anim-{menu_seq}").into()),
                 transition_200ms(),
-                |el, t| el.opacity(t),
+                move |el, t| {
+                    let progress = if is_closing { 1.0 - t } else { t };
+                    el.opacity(progress)
+                },
             )
     }
 

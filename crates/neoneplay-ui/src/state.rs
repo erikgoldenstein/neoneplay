@@ -117,6 +117,9 @@ pub struct LoNodeState {
     pub last_diffs: Vec<FieldDiff>,
     /// Local revision snapshots captured while this card has been open.
     pub snapshots: Vec<LoSnapshot>,
+    /// Previous expansion height & monotonic counter for smooth 200ms height transitions.
+    pub prev_body_height: f32,
+    pub expand_anim_seq: u64,
 }
 
 impl LoNodeState {
@@ -135,6 +138,8 @@ impl LoNodeState {
             selected_revision_input: String::new(),
             last_diffs: Vec::new(),
             snapshots: Vec::new(),
+            prev_body_height: 0.0,
+            expand_anim_seq: 0,
         }
     }
 

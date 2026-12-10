@@ -48,11 +48,12 @@ impl NeonePlayApp {
         let edge_stroke = theme.edge_stroke;
         let dot_color = theme.dot_color;
 
-        let mut node_list: Vec<LoNodeState> = self.nodes.values().cloned().collect();
-        node_list.sort_by(|a, b| a.uri.cmp(&b.uri));
-        let card_elements: Vec<_> = node_list
+        let mut node_uris: Vec<String> = self.nodes.keys().cloned().collect();
+        node_uris.sort();
+        let card_elements: Vec<_> = node_uris
             .iter()
-            .map(|node| {
+            .filter_map(|uri| {
+                let node = self.nodes.get(uri)?;
                 let highlighted = filter_active
                     && (node.uri.to_lowercase().contains(&search_filter)
                         || node.type_short_name().to_lowercase().contains(&search_filter)
@@ -60,10 +61,11 @@ impl NeonePlayApp {
                             .rows
                             .iter()
                             .any(|r| r.value.to_lowercase().contains(&search_filter)));
-                self.render_lo_card(node, highlighted, cx).into_any_element()
+                Some(self.render_lo_card(node, highlighted, cx).into_any_element())
             })
             .collect();
         let is_empty_canvas = card_elements.is_empty();
+        let modal_open = self.active_menu.is_some() || self.closing_menu.is_some();
 
         div()
             .id("neoneplay-canvas")
@@ -135,27 +137,30 @@ impl NeonePlayApp {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        // Draw dotted background grid
-                        let step = (24.0 * viewport.zoom).max(10.0);
-                        let ox = viewport.x.rem_euclid(step);
-                        let oy = viewport.y.rem_euclid(step);
+                        // Draw dotted background grid (optimized 32px spacing + skip when occluded by modal for 120fps animations!)
                         let bw: f32 = bounds.size.width.into();
                         let bh: f32 = bounds.size.height.into();
                         let bx: f32 = bounds.origin.x.into();
                         let by: f32 = bounds.origin.y.into();
 
-                        let mut y = oy;
-                        while y < bh {
-                            let mut x = ox;
-                            while x < bw {
-                                let dot_bounds = gpui::Bounds {
-                                    origin: point(px(bx + x), px(by + y)),
-                                    size: gpui::size(px(2.0), px(2.0)),
-                                };
-                                window.paint_quad(gpui::fill(dot_bounds, dot_color));
-                                x += step;
+                        if !modal_open {
+                            let step = (32.0 * viewport.zoom).max(20.0);
+                            let ox = viewport.x.rem_euclid(step);
+                            let oy = viewport.y.rem_euclid(step);
+
+                            let mut y = oy;
+                            while y < bh {
+                                let mut x = ox;
+                                while x < bw {
+                                    let dot_bounds = gpui::Bounds {
+                                        origin: point(px(bx + x), px(by + y)),
+                                        size: gpui::size(px(2.0), px(2.0)),
+                                    };
+                                    window.paint_quad(gpui::fill(dot_bounds, dot_color));
+                                    x += step;
+                                }
+                                y += step;
                             }
-                            y += step;
                         }
 
                         // Draw floating cubic bezier edges + arrowheads
@@ -698,7 +703,14 @@ impl NeonePlayApp {
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(n) = this.nodes.get_mut(&uri_expand) {
+                                                    n.prev_body_height = match n.expansion {
+                                                        ExpansionState::Closed => 0.0,
+                                                        ExpansionState::Folded => 240.0,
+                                                        ExpansionState::Expanded => 420.0,
+                                                    };
                                                     n.expansion = n.expansion.next();
+                                                    n.expand_anim_seq =
+                                                        n.expand_anim_seq.wrapping_add(1);
                                                 }
                                                 cx.notify();
                                             }))
@@ -759,17 +771,19 @@ impl NeonePlayApp {
                             .child("↻"),
                     ),
             )
-            // Expanded Property List & Card Action Footer (200ms smooth transition + scrollable overflow)
+            // Expanded Property List & Card Action Footer (200ms smooth height + opacity transition + scrollable overflow)
             .when(expansion != ExpansionState::Closed, |el| {
                 let target_h = if expansion == ExpansionState::Folded {
                     200.0
                 } else {
                     380.0
                 };
+                let from_h = node.prev_body_height;
+                let to_h = target_h + 64.0;
                 let rows = node.rows.clone();
                 let card_uri = node.uri.clone();
                 let anim_id = gpui::ElementId::Name(
-                    format!("card-exp-{}-{:?}", node.uri, expansion).into(),
+                    format!("card-exp-{}-{}", node.uri, node.expand_anim_seq).into(),
                 );
                 el.child(
                     div()
@@ -1094,8 +1108,9 @@ impl NeonePlayApp {
                                         }),
                                 ),
                         )
-                        .with_animation(anim_id, transition_200ms(), |body, t| {
-                            body.opacity(t)
+                        .with_animation(anim_id, transition_200ms(), move |body, t| {
+                            let cur_h = from_h + (to_h - from_h) * t;
+                            body.max_h(px(cur_h)).overflow_hidden().opacity(t)
                         }),
                 )
             })

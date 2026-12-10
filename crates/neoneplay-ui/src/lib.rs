@@ -115,6 +115,10 @@ pub struct NeonePlayApp {
     pub dragging_node: Option<(String, f32, f32)>,
     pub panning_canvas: Option<(f32, f32)>,
     pub active_menu: Option<MenuTab>,
+    pub closing_menu: Option<MenuTab>,
+    pub menu_anim_seq: u64,
+    pub tab_anim_seq: u64,
+    pub theme_anim_seq: u64,
     pub history_mode: HistoryViewMode,
     pub workflow_tab: WorkflowSubTab,
     pub server_form: ServerForm,
@@ -207,6 +211,10 @@ impl NeonePlayApp {
             dragging_node: None,
             panning_canvas: None,
             active_menu: None,
+            closing_menu: None,
+            menu_anim_seq: 0,
+            tab_anim_seq: 0,
+            theme_anim_seq: 0,
             history_mode: HistoryViewMode::AllOpenData,
             workflow_tab: WorkflowSubTab::ActionRequests,
             server_form,
@@ -249,9 +257,57 @@ impl NeonePlayApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.config.dark_mode = !self.config.dark_mode;
+        self.theme_anim_seq = self.theme_anim_seq.wrapping_add(1);
         text_input::set_input_dark_mode(self.config.dark_mode);
         self.persist_config();
         cx.notify();
+    }
+
+    pub fn open_menu(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
+        if self.active_menu == Some(tab) {
+            self.close_menu(cx);
+        } else {
+            let was_closed = self.active_menu.is_none();
+            self.closing_menu = None;
+            self.active_menu = Some(tab);
+            if was_closed {
+                self.menu_anim_seq = self.menu_anim_seq.wrapping_add(1);
+            }
+            self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub fn switch_menu_tab(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
+        if self.active_menu != Some(tab) {
+            self.active_menu = Some(tab);
+            self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// Close the unified menu with a smooth 200ms exit transition.
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(prev) = self.active_menu.take() else {
+            return;
+        };
+        self.closing_menu = Some(prev);
+        self.menu_anim_seq = self.menu_anim_seq.wrapping_add(1);
+        let seq = self.menu_anim_seq;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::theme::TRANSITION_DURATION)
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.menu_anim_seq == seq {
+                    app.closing_menu = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn find_server_for_uri(&self, uri: &str) -> Option<&ServerConfig> {
@@ -630,20 +686,10 @@ impl NeonePlayApp {
         .detach();
     }
 
-    pub fn open_menu(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
-        if self.active_menu == Some(tab) {
-            self.active_menu = None;
-        } else {
-            self.active_menu = Some(tab);
-        }
-        cx.notify();
-    }
-
     pub fn load_events_for_lo(&mut self, lo_uri: String, cx: &mut Context<Self>) {
         self.hub.selected_lo_uri = Some(lo_uri.clone());
         self.hub.events_loading = true;
-        self.active_menu = Some(MenuTab::Events);
-        cx.notify();
+        self.open_menu(MenuTab::Events, cx);
 
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
@@ -1186,8 +1232,8 @@ impl Render for NeonePlayApp {
             .child(self.render_canvas(window, cx))
             // Floating Top Header bar (z-10)
             .child(self.render_header(window, cx))
-            // Active Unified Menu overlay (z-20)
-            .when(self.active_menu.is_some(), |el| {
+            // Active or Closing Unified Menu overlay (z-20, 200ms enter & exit transitions)
+            .when(self.active_menu.is_some() || self.closing_menu.is_some(), |el| {
                 el.child(self.render_unified_menu(window, cx))
             })
             // Toast notification banner (200ms smooth slide & fade)
