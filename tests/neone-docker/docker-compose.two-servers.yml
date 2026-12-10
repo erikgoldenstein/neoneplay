@@ -1,0 +1,44 @@
+# Two-server real NE:ONE v3.0.1 stack (IATA ONE Record 2026-07: API 2.3.0 / Cargo 3.3.0)
+# Server A (Airline):   http://127.0.0.1:8081
+# Server B (Forwarder): http://127.0.0.1:8082
+#
+# Start:  docker compose -f tests/neone-docker/docker-compose.two-servers.yml up -d
+# Reset:  docker compose -f tests/neone-docker/docker-compose.two-servers.yml down -v && \
+#         docker compose -f tests/neone-docker/docker-compose.two-servers.yml up -d
+
+services:
+  neone-airline:
+    image: ${NEONE_IMAGE:-git.openlogisticsfoundation.org:5050/wg-digitalaircargo/ne-one/ne-one-server:3.0.1}
+    container_name: neone-airline
+    ports:
+      - "8081:8080"
+    environment:
+      QUARKUS_HTTP_PORT: "8080"
+      QUARKUS_HTTP_CORS_ENABLED: "true"
+      QUARKUS_HTTP_CORS_ORIGINS: "/.*/"
+      QUARKUS_OIDC_TENANT_ENABLED: "false"
+      NEONE_BASE_URL: "http://127.0.0.1:8081"
+      AUTH_BLIND_MODE: "true"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/q/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 25
+
+  neone-forwarder:
+    image: ${NEONE_IMAGE:-git.openlogisticsfoundation.org:5050/wg-digitalaircargo/ne-one/ne-one-server:3.0.1}
+    container_name: neone-forwarder
+    ports:
+      - "8082:8080"
+    environment:
+      QUARKUS_HTTP_PORT: "8080"
+      QUARKUS_HTTP_CORS_ENABLED: "true"
+      QUARKUS_HTTP_CORS_ORIGINS: "/.*/"
+      QUARKUS_OIDC_TENANT_ENABLED: "false"
+      NEONE_BASE_URL: "http://127.0.0.1:8082"
+      AUTH_BLIND_MODE: "true"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/q/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 25

@@ -3474,6 +3474,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "neoneplay-scenario"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "neoneplay-auth",
+ "neoneplay-core",
+ "neoneplay-ontology",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "neoneplay-storage"
 version = "0.2.0"
 dependencies = [

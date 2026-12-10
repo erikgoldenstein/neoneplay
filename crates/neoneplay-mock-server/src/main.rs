@@ -948,6 +948,16 @@ async fn create_verification_request(State(state): State<MockState>) -> Response
     ld_json_response(StatusCode::CREATED, json!({ "@id": ar_uri }), &[("location", ar_uri)])
 }
 
+/// `POST /_admin/reset` — Reset the mock server back to its initial seeded state.
+async fn admin_reset(State(state): State<MockState>) -> Response {
+    let fresh = MockState::seeded(state.base_url.clone());
+    *state.objects.write().unwrap() = fresh.objects.read().unwrap().clone();
+    *state.action_requests.write().unwrap() = fresh.action_requests.read().unwrap().clone();
+    *state.subscriptions.write().unwrap() = Vec::new();
+    *state.demo_counter.write().unwrap() = 0;
+    ld_json_response(StatusCode::OK, json!({ "reset": true }), &[])
+}
+
 /// `POST /_demo/tick` — Trigger a live change on `piece-001` to test Live Watch & History diffs!
 async fn demo_tick(State(state): State<MockState>) -> Response {
     match state.simulate_live_change() {
@@ -1030,6 +1040,7 @@ async fn main() {
         )
         .route("/access-delegations", post(create_access_delegation))
         .route("/verification-requests", post(create_verification_request))
+        .route("/_admin/reset", post(admin_reset))
         .route("/_demo/tick", post(demo_tick))
         .with_state(state)
         .layer(cors);

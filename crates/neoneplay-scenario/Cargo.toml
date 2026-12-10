@@ -1,0 +1,21 @@
+[package]
+name = "neoneplay-scenario"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "neoneplay-scenario"
+path = "src/main.rs"
+
+[dependencies]
+neoneplay-core.workspace = true
+neoneplay-auth.workspace = true
+neoneplay-ontology.workspace = true
+tokio.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls"] }
+serde_json.workspace = true
+chrono.workspace = true
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
