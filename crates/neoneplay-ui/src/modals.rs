@@ -617,12 +617,13 @@ impl NeonePlayApp {
             .read(cx)
             .text()
             .to_lowercase();
-        let classes: Vec<_> = self
+        let class_names: Vec<String> = self
             .ontology
-            .logistics_object_classes()
-            .into_iter()
-            .filter(|c| filter.is_empty() || c.local_name.to_lowercase().contains(&filter))
+            .sorted_logistics_object_class_names()
+            .iter()
+            .filter(|name| filter.is_empty() || name.to_lowercase().contains(&filter))
             .take(30)
+            .cloned()
             .collect();
         let servers = self.config.servers.clone();
 
@@ -643,8 +644,7 @@ impl NeonePlayApp {
                         .flex()
                         .flex_wrap()
                         .gap_1p5()
-                        .children(classes.into_iter().map(|c| {
-                            let name = c.local_name.clone();
+                        .children(class_names.into_iter().map(|name| {
                             let active = self.modal_forms.create_lo_class == name;
                             button(
                                 gpui::ElementId::Name(format!("cls-{name}").into()),

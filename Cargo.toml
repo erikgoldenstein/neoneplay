@@ -67,6 +67,9 @@ console_error_panic_hook = "0.1"
 # Testing
 wiremock = "0.6"
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -25,7 +25,12 @@ impl NeonePlayApp {
         let vh: f32 = vp_size.height.into();
         const CULL_MARGIN: f32 = 80.0;
 
-        let search_filter = self.search_input.read(cx).text().trim().to_lowercase();
+        let modal_open = self.active_menu.is_some() || self.closing_menu.is_some();
+        let search_filter = if modal_open {
+            String::new()
+        } else {
+            self.search_input.read(cx).text().trim().to_lowercase()
+        };
         let filter_active = !search_filter.is_empty() && !is_valid_http_url(&search_filter);
 
         // Precompute floating edge geometry — culled to only edges intersecting the viewport!
@@ -124,7 +129,6 @@ impl NeonePlayApp {
                 Some(self.render_lo_card(node, highlighted, cx).into_any_element())
             })
             .collect();
-        let modal_open = self.active_menu.is_some() || self.closing_menu.is_some();
 
         div()
             .id("neoneplay-canvas")
@@ -203,7 +207,11 @@ impl NeonePlayApp {
                         let by: f32 = bounds.origin.y.into();
 
                         if !modal_open {
-                            let step = (32.0 * viewport.zoom).max(20.0);
+                            // Double step smoothly when zoomed out so dot quad count stays bounded at every zoom level
+                            let mut step = 32.0 * viewport.zoom;
+                            while step < 28.0 {
+                                step *= 2.0;
+                            }
                             let ox = viewport.x.rem_euclid(step);
                             let oy = viewport.y.rem_euclid(step);
 
@@ -484,7 +492,6 @@ impl NeonePlayApp {
         let uri_history = node.uri.clone();
         let uri_select = node.uri.clone();
         let diff_count = node.last_diffs.len();
-        let last_diffs = node.last_diffs.clone();
 
         let type_name = node.type_short_name();
         let rev_label = node
@@ -812,8 +819,16 @@ impl NeonePlayApp {
                 };
                 let from_h = node.prev_body_height;
                 let to_h = target_h + 64.0;
-                let rows = node.rows.clone();
                 let card_uri = node.uri.clone();
+                let diff_map: std::collections::HashMap<&str, &neoneplay_core::FieldDiff> =
+                    if node.last_diffs.is_empty() {
+                        std::collections::HashMap::new()
+                    } else {
+                        node.last_diffs
+                            .iter()
+                            .map(|d| (d.row_id.as_str(), d))
+                            .collect()
+                    };
                 let anim_id = gpui::ElementId::Name(
                     format!("card-exp-{}-{}", node.uri, node.expand_anim_seq).into(),
                 );
@@ -824,7 +839,7 @@ impl NeonePlayApp {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        // Scrollable property rows
+                        // Scrollable property rows (borrows &node.rows with O(1) diff lookup — zero Vec clones per frame)
                         .child(
                             div()
                                 .id(gpui::ElementId::Name(format!("props-{}", node.uri).into()))
@@ -834,14 +849,18 @@ impl NeonePlayApp {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .children(rows.into_iter().take(40).map(|row| {
+                                .children(node.rows.iter().take(40).map(|row| {
                                     let indent_px = px((row.indentation as f32) * 12.0);
                                     let target_uri = row.value.clone();
                                     let edge_label = row.label.clone();
                                     let src_uri = card_uri.clone();
-                                    let del_row = row.clone();
+                                    let del_row = if in_edit && !row.is_embedded_obj {
+                                        Some(row.clone())
+                                    } else {
+                                        None
+                                    };
                                     let del_src = card_uri.clone();
-                                    let row_diff = last_diffs.iter().find(|d| d.row_id == row.id);
+                                    let row_diff = diff_map.get(row.id.as_str()).copied();
                                     let row_bg = match row_diff.map(|d| d.kind) {
                                         Some(FieldDiffKind::Added) => rgba(0x22c55e28),
                                         Some(FieldDiffKind::Modified) => rgba(0xf59e0b28),
@@ -918,11 +937,11 @@ impl NeonePlayApp {
                                                 })
                                                 .into_any_element()
                                         })
-                                        .when(in_edit && !row.is_embedded_obj, |r_el| {
+                                        .when_some(del_row, |r_el, del_row| {
                                             r_el.child(
                                                 div()
                                                     .id(gpui::ElementId::Name(
-                                                        format!("del-{}", row.id).into(),
+                                                        format!("del-{}", del_row.id).into(),
                                                     ))
                                                     .cursor_pointer()
                                                     .px_1p5()

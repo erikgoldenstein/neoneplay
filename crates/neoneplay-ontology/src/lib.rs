@@ -139,6 +139,9 @@ pub struct OntologyRegistry {
     pub classes: BTreeMap<String, ClassDef>,
     pub properties: BTreeMap<String, PropertyDef>,
     pub code_lists: BTreeMap<String, Vec<CodeListValue>>,
+    /// Pre-sorted cache of concrete LogisticsObject class local names (O(1) UI lookup).
+    #[serde(skip)]
+    sorted_lo_class_names: Vec<String>,
 }
 
 static REG_2026_07: OnceLock<OntologyRegistry> = OnceLock::new();
@@ -226,7 +229,25 @@ impl OntologyRegistry {
             }
         }
 
+        merged.rebuild_caches();
         merged
+    }
+
+    pub fn rebuild_caches(&mut self) {
+        let mut names: Vec<String> = self
+            .classes
+            .values()
+            .filter(|c| c.is_logistics_object && !c.deprecated)
+            .map(|c| c.local_name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        self.sorted_lo_class_names = names;
+    }
+
+    /// O(1) pre-sorted slice of concrete LogisticsObject class names.
+    pub fn sorted_logistics_object_class_names(&self) -> &[String] {
+        &self.sorted_lo_class_names
     }
 
     /// Merge another ontology into `self` (extensions add new classes/properties or enrich existing ones).

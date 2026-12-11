@@ -241,8 +241,20 @@ impl NeonePlayApp {
             &self.edges,
             self.viewport,
         ));
-        if let Err(e) = neoneplay_storage::save_config(&self.config) {
-            tracing::warn!("Failed saving config: {e}");
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let cfg = self.config.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = neoneplay_storage::save_config(&cfg) {
+                    tracing::warn!("Failed saving config: {e}");
+                }
+            });
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            if let Err(e) = neoneplay_storage::save_config(&self.config) {
+                tracing::warn!("Failed saving config: {e}");
+            }
         }
     }
 
