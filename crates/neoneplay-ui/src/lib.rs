@@ -115,9 +115,11 @@ pub struct NeonePlayApp {
     pub dragging_node: Option<(String, f32, f32)>,
     pub panning_canvas: Option<(f32, f32)>,
     pub active_menu: Option<MenuTab>,
+    pub prev_menu_tab: MenuTab,
     pub closing_menu: Option<MenuTab>,
     pub menu_anim_seq: u64,
     pub tab_anim_seq: u64,
+    pub watch_anim_seq: u64,
     pub theme_anim_seq: u64,
     pub history_mode: HistoryViewMode,
     pub workflow_tab: WorkflowSubTab,
@@ -211,9 +213,11 @@ impl NeonePlayApp {
             dragging_node: None,
             panning_canvas: None,
             active_menu: None,
+            prev_menu_tab: MenuTab::Servers,
             closing_menu: None,
             menu_anim_seq: 0,
             tab_anim_seq: 0,
+            watch_anim_seq: 0,
             theme_anim_seq: 0,
             history_mode: HistoryViewMode::AllOpenData,
             workflow_tab: WorkflowSubTab::ActionRequests,
@@ -280,6 +284,11 @@ impl NeonePlayApp {
             self.close_menu(cx);
         } else {
             let was_closed = self.active_menu.is_none();
+            if let Some(prev) = self.active_menu {
+                self.prev_menu_tab = prev;
+            } else {
+                self.prev_menu_tab = tab;
+            }
             self.closing_menu = None;
             self.active_menu = Some(tab);
             if was_closed {
@@ -292,6 +301,7 @@ impl NeonePlayApp {
 
     pub fn switch_menu_tab(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
         if self.active_menu != Some(tab) {
+            self.prev_menu_tab = self.active_menu.unwrap_or(tab);
             self.active_menu = Some(tab);
             self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
             cx.notify();
@@ -419,6 +429,7 @@ impl NeonePlayApp {
 
     pub fn toggle_live_watch(&mut self, cx: &mut Context<Self>) {
         self.hub.live_watch_enabled = !self.hub.live_watch_enabled;
+        self.watch_anim_seq = self.watch_anim_seq.wrapping_add(1);
         if self.hub.live_watch_enabled {
             self.show_toast("Live Watch enabled — polling open objects for changes", false, cx);
             cx.spawn(async move |this, cx| {

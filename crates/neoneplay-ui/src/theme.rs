@@ -9,6 +9,17 @@ pub fn transition_200ms() -> Animation {
     Animation::new(TRANSITION_DURATION).with_easing(ease_out_quint())
 }
 
+/// Linearly interpolate two `Rgba` colors for smooth 200ms color transitions.
+pub fn lerp_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+}
+
 /// Refactoring UI WCAG-verified Zinc + Violet design token system (Light & Dark).
 /// - Strictly 3 text hierarchy stops (`text_primary`, `text_secondary`, `text_muted`), all >= 4.5:1 WCAG AA.
 /// - Dedicated semantic badge foreground/background ramps (never grey on color, never low-contrast dark-on-dark).

@@ -1,8 +1,12 @@
-use gpui::{Context, InteractiveElement, ParentElement, Styled, Window, div, prelude::*, px, rgb};
+use gpui::{
+    AnimationExt, Context, InteractiveElement, ParentElement, Styled, Window, div, prelude::*, px,
+    rgb,
+};
 use neoneplay_core::{CanvasPoint, jsonld::is_valid_http_url};
 
 use crate::NeonePlayApp;
 use crate::state::MenuTab;
+use crate::theme::{lerp_rgba, transition_200ms};
 
 impl NeonePlayApp {
     /// 1-to-1 top Header bar matching `src/components/Header/Header.js` + `Searchbar.js`.
@@ -184,37 +188,56 @@ impl NeonePlayApp {
                                 .child(format!("Bulk Event ({selected_count})")),
                         )
                     })
-                    // Live Watch Toggle (polls open cards to visualize live incoming changes)
-                    .child(
+                    // Live Watch Toggle (smooth 200ms color + border + text transition)
+                    .child({
+                        let watch_seq = self.watch_anim_seq;
+                        let from_bg = if live_watch { theme.card_bg } else { theme.success };
+                        let to_bg = if live_watch { theme.success } else { theme.card_bg };
+                        let from_border = if live_watch {
+                            theme.card_border
+                        } else {
+                            theme.success
+                        };
+                        let to_border = if live_watch {
+                            theme.success
+                        } else {
+                            theme.card_border
+                        };
+                        let from_text = if live_watch {
+                            theme.text_secondary
+                        } else {
+                            rgb(0xffffff)
+                        };
+                        let to_text = if live_watch {
+                            rgb(0xffffff)
+                        } else {
+                            theme.text_secondary
+                        };
+
                         div()
                             .id("btn-live-watch")
                             .cursor_pointer()
                             .px_3()
                             .py_1p5()
                             .rounded_full()
-                            .bg(if live_watch {
-                                theme.success
-                            } else {
-                                theme.card_bg
-                            })
                             .border_1()
-                            .border_color(if live_watch {
-                                theme.success
-                            } else {
-                                theme.card_border
-                            })
-                            .text_color(if live_watch {
-                                rgb(0xffffff)
-                            } else {
-                                theme.text_secondary
-                            })
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_live_watch(cx);
                             }))
-                            .child(if live_watch { "● Live" } else { "○ Watch" }),
-                    )
+                            .child(if live_watch { "● Live" } else { "○ Watch" })
+                            .with_animation(
+                                gpui::ElementId::Name(format!("watch-anim-{watch_seq}").into()),
+                                transition_200ms(),
+                                move |el, t| {
+                                    let p = if watch_seq == 0 { 1.0 } else { t };
+                                    el.bg(lerp_rgba(from_bg, to_bg, p))
+                                        .border_color(lerp_rgba(from_border, to_border, p))
+                                        .text_color(lerp_rgba(from_text, to_text, p))
+                                },
+                            )
+                    })
                     // Create Logistics Object (+)
                     .child(self.header_circle_button(
                         "btn-add-lo",

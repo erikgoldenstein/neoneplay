@@ -35,9 +35,48 @@ impl NeonePlayApp {
         let menu_seq = self.menu_anim_seq;
         let tab_seq = self.tab_anim_seq;
 
-        let top_tabs: Vec<_> = MenuTab::ALL
-            .into_iter()
-            .map(|tab| {
+        // Sliding active-tab highlight bar (uniform tab width -> indicator glides smoothly in 200ms!)
+        const TAB_W: f32 = 120.0;
+        const TAB_GAP: f32 = 4.0;
+        const TAB_PAD: f32 = 4.0;
+        let active_idx = MenuTab::ALL
+            .iter()
+            .position(|t| *t == active_tab)
+            .unwrap_or(0);
+        let prev_idx = MenuTab::ALL
+            .iter()
+            .position(|t| *t == self.prev_menu_tab)
+            .unwrap_or(active_idx);
+        let from_x = TAB_PAD + (prev_idx as f32) * (TAB_W + TAB_GAP);
+        let to_x = TAB_PAD + (active_idx as f32) * (TAB_W + TAB_GAP);
+
+        let sliding_tab_bar = div()
+            .relative()
+            .p(px(TAB_PAD))
+            .rounded_lg()
+            .bg(theme.pill_bg)
+            .flex()
+            .items_center()
+            .gap(px(TAB_GAP))
+            // Sliding elevated highlight pill behind the active tab
+            .child(
+                div()
+                    .absolute()
+                    .top(px(TAB_PAD))
+                    .bottom(px(TAB_PAD))
+                    .w(px(TAB_W))
+                    .rounded_md()
+                    .bg(theme.card_bg)
+                    .shadow_sm()
+                    .with_animation(
+                        gpui::ElementId::Name(format!("tab-slider-{tab_seq}").into()),
+                        transition_200ms(),
+                        move |pill, t| pill.left(px(from_x + (to_x - from_x) * t)),
+                    ),
+            )
+            // Interactive tab triggers rendered cleanly on top of the sliding pill
+            .children(MenuTab::ALL.into_iter().map(|tab| {
+                let is_active = tab == active_tab;
                 let label = match tab {
                     MenuTab::Servers if !self.config.servers.is_empty() => {
                         format!("Servers ({})", self.config.servers.len())
@@ -50,17 +89,33 @@ impl NeonePlayApp {
                     }
                     _ => tab.label().to_string(),
                 };
-                tab_trigger(
-                    gpui::ElementId::Name(format!("menu-tab-{:?}", tab).into()),
-                    label,
-                    tab == active_tab,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
+                div()
+                    .id(gpui::ElementId::Name(format!("menu-tab-{:?}", tab).into()))
+                    .relative()
+                    .cursor_pointer()
+                    .w(px(TAB_W))
+                    .py_1()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(if is_active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_active {
+                        theme.text_primary
+                    } else {
+                        theme.text_muted
+                    })
+                    .hover(|s| s.text_color(theme.text_primary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.switch_menu_tab(tab, cx);
-                    }),
-                )
-            })
-            .collect();
+                    }))
+                    .child(label)
+            }));
 
         let body = match active_tab {
             MenuTab::Servers => self.render_tab_servers(window, cx).into_any_element(),
@@ -148,8 +203,8 @@ impl NeonePlayApp {
                                         }),
                                     )),
                             )
-                            // Single shadcn segmented TabsList
-                            .child(tabs_list(theme, top_tabs)),
+                            // Single shadcn segmented TabsList with 200ms sliding highlight
+                            .child(sliding_tab_bar),
                     )
                     .child(separator(theme))
                     // Scrollable Tab Content Area (fixed modal height -> smooth vertical scroll + 200ms tab transition)
