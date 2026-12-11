@@ -1,12 +1,20 @@
-use gpui::{Animation, Hsla, Rgba, ease_out_quint, rgb, rgba};
+use gpui::{Animation, Hsla, Rgba, ease_in_out, ease_out_quint, rgb, rgba};
 use std::time::Duration;
 
 /// Global 200ms transition duration used across all UI animations.
 pub const TRANSITION_DURATION: Duration = Duration::from_millis(200);
 
+/// Smooth 240ms transition duration for color and toggle state changes.
+pub const TOGGLE_TRANSITION_DURATION: Duration = Duration::from_millis(240);
+
 /// Standard 200ms ease-out GPUI animation.
 pub fn transition_200ms() -> Animation {
     Animation::new(TRANSITION_DURATION).with_easing(ease_out_quint())
+}
+
+/// Smooth 240ms ease-in-out animation for switches, pills, and color morphs.
+pub fn transition_smooth_240ms() -> Animation {
+    Animation::new(TOGGLE_TRANSITION_DURATION).with_easing(ease_in_out)
 }
 
 /// Linearly interpolate two `Rgba` colors for smooth 200ms color transitions.

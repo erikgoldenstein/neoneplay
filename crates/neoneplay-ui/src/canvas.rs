@@ -1,29 +1,189 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use gpui::{
-    AnimationExt, ClipboardItem, Context, InteractiveElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, ScrollEvent, Styled, Window, canvas,
-    div, point, prelude::*, px, rgb, rgba,
+    AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId,
+    GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Rems,
+    ScrollEvent, Styled, Window, canvas, div, point, prelude::*, px, rems, rgb, rgba,
 };
 use neoneplay_core::{
-    CanvasPoint, FieldDiffKind, StagedChange, StagedOp, jsonld::is_valid_http_url,
+    CanvasPoint, FieldDiffKind, StagedOp, jsonld::is_valid_http_url,
 };
+use neoneplay_ontology::XSD_NS;
 
 use crate::NeonePlayApp;
 use crate::state::{
-    CARD_WIDTH, ExpansionState, HistoryViewMode, LoNodeState, MenuTab,
-    compute_floating_edge_anchors, is_rect_in_viewport,
+    CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState, MenuTab,
+    compute_edge_geometry, compute_floating_edge_anchors, fit_viewport_to_nodes,
+    format_display_value, format_timestamp_short, is_rect_in_viewport, short_iri_name,
+    short_uri_tail, zoom_viewport_at,
 };
 use crate::theme::{parse_hex_color, transition_200ms};
 
+/// Convert a 1x-zoom pixel measurement into `Rems` so it scales proportionally
+/// inside `RemSizeScope` (where `1rem = 16.0 * viewport.zoom`).
+#[inline]
+fn r(px_at_1x: f32) -> Rems {
+    rems(px_at_1x / 16.0)
+}
+
+type CardHeightMap = Rc<RefCell<HashMap<String, f32>>>;
+
+struct CardMeasure {
+    uri: String,
+    heights: CardHeightMap,
+    has_edges: bool,
+}
+
+/// Wrapper element that scales all `rems(...)` layout, typography, padding, gaps,
+/// and border radii inside its subtree proportionally to `viewport.zoom`, and
+/// optionally measures the exact rendered world-space height of a card during
+/// `prepaint` so floating edges attach cleanly to card boundaries.
+struct RemSizeScope {
+    rem_size: Pixels,
+    zoom: f32,
+    measure: Option<CardMeasure>,
+    child: AnyElement,
+}
+
+impl RemSizeScope {
+    fn scaled(zoom: f32, child: impl IntoElement) -> Self {
+        Self {
+            rem_size: px((16.0 * zoom).clamp(4.0, 48.0)),
+            zoom,
+            measure: None,
+            child: child.into_any_element(),
+        }
+    }
+
+    fn measured_card(
+        zoom: f32,
+        uri: String,
+        heights: CardHeightMap,
+        has_edges: bool,
+        child: impl IntoElement,
+    ) -> Self {
+        Self {
+            rem_size: px((16.0 * zoom).clamp(4.0, 48.0)),
+            zoom,
+            measure: Some(CardMeasure {
+                uri,
+                heights,
+                has_edges,
+            }),
+            child: child.into_any_element(),
+        }
+    }
+}
+
+impl Element for RemSizeScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id = window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.request_layout(window, cx)
+        });
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(ref m) = self.measure {
+            let h_px: f32 = bounds.size.height.into();
+            if h_px > 4.0 && self.zoom > 0.05 {
+                let world_h = (h_px / self.zoom).max(60.0);
+                let mut map = m.heights.borrow_mut();
+                let prev = map.get(&m.uri).copied().unwrap_or(0.0);
+                if (prev - world_h).abs() > 1.5 {
+                    map.insert(m.uri.clone(), world_h);
+                    if m.has_edges {
+                        window.request_animation_frame();
+                    }
+                }
+            }
+        }
+        window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.paint(window, cx);
+        });
+    }
+}
+
+/// Helper to draw a small filled circle using a 12-segment polygon (native + WASM).
+fn paint_filled_dot(window: &mut Window, cx: f32, cy: f32, radius: f32, color: gpui::Rgba) {
+    const SEGMENTS: usize = 12;
+    let mut pts = Vec::with_capacity(SEGMENTS);
+    for i in 0..SEGMENTS {
+        let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        pts.push(point(
+            px(cx + radius * angle.cos()),
+            px(cy + radius * angle.sin()),
+        ));
+    }
+    let mut builder = PathBuilder::fill();
+    builder.add_polygon(&pts, true);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
 impl NeonePlayApp {
-    /// Full-viewport infinite dotted canvas with GPU-rendered floating bezier edges,
-    /// `LOCard` nodes, zoom controls, and MiniMap (1-to-1 with `Canvas.js` + `LOCard.js`).
+    fn node_world_height(&self, uri: &str, node: &LoNodeState) -> f32 {
+        self.measured_card_heights
+            .borrow()
+            .get(uri)
+            .copied()
+            .unwrap_or_else(|| node.estimated_card_height())
+    }
+
+    /// Full-viewport infinite dotted canvas with true proportional zoom, mouse-anchored
+    /// scroll zoom, pixel-accurate GPU bezier edges with tangent-aligned arrowheads,
+    /// z-ordered `LOCard` nodes with inline property editing/adding, zoom controls, and MiniMap.
     pub fn render_canvas(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let viewport = self.viewport;
         let vp_size = window.viewport_size();
         let vw: f32 = vp_size.width.into();
         let vh: f32 = vp_size.height.into();
-        const CULL_MARGIN: f32 = 80.0;
+        const CULL_MARGIN: f32 = 120.0;
 
         let modal_open = self.active_menu.is_some() || self.closing_menu.is_some();
         let search_filter = if modal_open {
@@ -32,90 +192,173 @@ impl NeonePlayApp {
             self.search_input.read(cx).text().trim().to_lowercase()
         };
         let filter_active = !search_filter.is_empty() && !is_valid_http_url(&search_filter);
+        let selected_lo_uri = self.hub.selected_lo_uri.as_deref();
 
-        // Precompute floating edge geometry — culled to only edges intersecting the viewport!
+        // Group parallel / bidirectional edges between the same unordered pair of cards
+        // so their curves and labels separate cleanly instead of colliding.
+        let mut pair_totals: HashMap<(&str, &str), usize> = HashMap::new();
+        for edge in &self.edges {
+            if self.nodes.contains_key(&edge.source) && self.nodes.contains_key(&edge.target) {
+                let pair = if edge.source <= edge.target {
+                    (edge.source.as_str(), edge.target.as_str())
+                } else {
+                    (edge.target.as_str(), edge.source.as_str())
+                };
+                *pair_totals.entry(pair).or_insert(0) += 1;
+            }
+        }
+        let mut pair_seen: HashMap<(&str, &str), usize> = HashMap::new();
+
+        // Precompute floating edge geometry — culled to edges intersecting the viewport
         let edge_draw_list: Vec<_> = self
             .edges
             .iter()
             .filter_map(|edge| {
                 let src = self.nodes.get(&edge.source)?;
                 let dst = self.nodes.get(&edge.target)?;
+                let src_h = self.node_world_height(&edge.source, src);
+                let dst_h = self.node_world_height(&edge.target, dst);
+                let pair = if edge.source <= edge.target {
+                    (edge.source.as_str(), edge.target.as_str())
+                } else {
+                    (edge.target.as_str(), edge.source.as_str())
+                };
+                let total = pair_totals.get(&pair).copied().unwrap_or(1);
+                let idx = *pair_seen.entry(pair).or_insert(0);
+                pair_seen.insert(pair, idx + 1);
+                let parallel_slot = if total > 1 {
+                    let raw = idx as f32 - (total as f32 - 1.0) * 0.5;
+                    // Flip sign for reverse direction so A->B and B->A separate symmetrically
+                    if edge.source <= edge.target {
+                        raw
+                    } else {
+                        -raw
+                    }
+                } else {
+                    0.0
+                };
+
                 let anchors = compute_floating_edge_anchors(
                     src.position,
                     CARD_WIDTH,
-                    src.expansion.card_height(),
+                    src_h,
                     dst.position,
                     CARD_WIDTH,
-                    dst.expansion.card_height(),
+                    dst_h,
                 );
-                let sx = anchors.sx * viewport.zoom + viewport.x;
-                let sy = anchors.sy * viewport.zoom + viewport.y;
-                let tx = anchors.tx * viewport.zoom + viewport.x;
-                let ty = anchors.ty * viewport.zoom + viewport.y;
-                let min_x = sx.min(tx);
-                let min_y = sy.min(ty);
-                let w = (sx - tx).abs();
-                let h = (sy - ty).abs();
-                if !is_rect_in_viewport(min_x, min_y, w, h, vw, vh, CULL_MARGIN) {
+                let geom = compute_edge_geometry(anchors, viewport, parallel_slot);
+
+                let min_x = geom.p0.0.min(geom.tip.0).min(geom.ctrl1.0).min(geom.ctrl2.0);
+                let max_x = geom.p0.0.max(geom.tip.0).max(geom.ctrl1.0).max(geom.ctrl2.0);
+                let min_y = geom.p0.1.min(geom.tip.1).min(geom.ctrl1.1).min(geom.ctrl2.1);
+                let max_y = geom.p0.1.max(geom.tip.1).max(geom.ctrl1.1).max(geom.ctrl2.1);
+                if !is_rect_in_viewport(
+                    min_x,
+                    min_y,
+                    max_x - min_x,
+                    max_y - min_y,
+                    vw,
+                    vh,
+                    CULL_MARGIN,
+                ) {
                     return None;
                 }
-                Some((anchors, edge.label.clone().unwrap_or_default()))
+                let is_active = selected_lo_uri == Some(edge.source.as_str())
+                    || selected_lo_uri == Some(edge.target.as_str());
+                Some((geom, edge.label.clone().unwrap_or_default(), is_active))
             })
             .collect();
 
         let edge_stroke = theme.edge_stroke;
+        let edge_active_stroke = theme.accent;
         let dot_color = theme.dot_color;
 
-        // Viewport-culled visible edge label pills
-        let visible_edge_labels: Vec<_> = edge_draw_list
-            .iter()
-            .filter_map(|(anchors, label)| {
-                if label.is_empty() {
-                    return None;
-                }
-                let mx = ((anchors.sx + anchors.tx) * 0.5) * viewport.zoom + viewport.x;
-                let my = ((anchors.sy + anchors.ty) * 0.5) * viewport.zoom + viewport.y - 12.0;
-                if !is_rect_in_viewport(mx - 40.0, my, 80.0, 24.0, vw, vh, CULL_MARGIN) {
-                    return None;
-                }
-                Some(
-                    div()
-                        .absolute()
-                        .left(px(mx - 40.0))
-                        .top(px(my))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(theme.edge_label_bg)
-                        .text_xs()
-                        .text_color(rgb(0xffffff))
-                        .child(label.clone()),
-                )
-            })
-            .collect();
-
-        // Viewport-culled LOCard nodes (only build & render cards inside the visible viewport!)
-        let mut node_uris: Vec<String> = self.nodes.keys().cloned().collect();
-        node_uris.sort();
-        let is_empty_canvas = node_uris.is_empty();
-        let dragging_uri = self.dragging_node.as_ref().map(|(u, _, _)| u.as_str());
-        let card_elements: Vec<_> = node_uris
-            .iter()
-            .filter_map(|uri| {
-                let node = self.nodes.get(uri)?;
-                let sx = node.position.x * viewport.zoom + viewport.x;
-                let sy = node.position.y * viewport.zoom + viewport.y;
-                let is_dragging = dragging_uri == Some(uri.as_str());
-                if !is_dragging
-                    && !is_rect_in_viewport(
-                        sx,
-                        sy,
-                        CARD_WIDTH + 24.0,
-                        node.expansion.card_height(),
+        // Viewport-culled, proportionally scaled, dead-center edge label pills
+        let show_edge_labels = viewport.zoom >= 0.42;
+        let visible_edge_labels: Vec<_> = if show_edge_labels {
+            edge_draw_list
+                .iter()
+                .filter_map(|(geom, label, is_active)| {
+                    if label.is_empty() {
+                        return None;
+                    }
+                    let (mx, my) = geom.label_pos;
+                    let wrap_w = (220.0 * viewport.zoom).max(90.0);
+                    let pill_h = 22.0 * viewport.zoom;
+                    if !is_rect_in_viewport(
+                        mx - wrap_w * 0.5,
+                        my - pill_h * 0.5,
+                        wrap_w,
+                        pill_h,
                         vw,
                         vh,
                         CULL_MARGIN,
-                    )
+                    ) {
+                        return None;
+                    }
+                    let pill = div()
+                        .absolute()
+                        .left(px(mx - wrap_w * 0.5))
+                        .top(px(my - pill_h * 0.5))
+                        .w(px(wrap_w))
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(if *is_active {
+                                    theme.accent_soft
+                                } else {
+                                    theme.card_bg
+                                })
+                                .border_1()
+                                .border_color(if *is_active {
+                                    theme.accent_border
+                                } else {
+                                    theme.card_border
+                                })
+                                .shadow_xs()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if *is_active {
+                                    theme.accent_text
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .whitespace_nowrap()
+                                .child(label.clone()),
+                        );
+                    Some(RemSizeScope::scaled(viewport.zoom, pill))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Z-ordered, viewport-culled LOCard nodes (active/dragged cards render on top!)
+        let mut node_order: Vec<(u64, String)> = self
+            .nodes
+            .iter()
+            .map(|(uri, n)| (n.z_index, uri.clone()))
+            .collect();
+        node_order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let is_empty_canvas = node_order.is_empty();
+        let dragging_uri = self.dragging_node.as_ref().map(|(u, _, _)| u.as_str());
+        let card_elements: Vec<_> = node_order
+            .iter()
+            .filter_map(|(_, uri)| {
+                let node = self.nodes.get(uri)?;
+                let sx = node.position.x * viewport.zoom + viewport.x;
+                let sy = node.position.y * viewport.zoom + viewport.y;
+                let scaled_w = CARD_WIDTH * viewport.zoom;
+                let scaled_h = self.node_world_height(uri, node) * viewport.zoom;
+                let is_dragging = dragging_uri == Some(uri.as_str());
+                if !is_dragging
+                    && !is_rect_in_viewport(sx, sy, scaled_w, scaled_h, vw, vh, CULL_MARGIN)
                 {
                     return None;
                 }
@@ -126,9 +369,31 @@ impl NeonePlayApp {
                             .rows
                             .iter()
                             .any(|r| r.value.to_lowercase().contains(&search_filter)));
-                Some(self.render_lo_card(node, highlighted, cx).into_any_element())
+                let has_edges = self
+                    .edges
+                    .iter()
+                    .any(|e| e.source == node.uri || e.target == node.uri);
+                let card_el = self.render_lo_card(node, highlighted, cx);
+                Some(
+                    RemSizeScope::measured_card(
+                        viewport.zoom,
+                        node.uri.clone(),
+                        self.measured_card_heights.clone(),
+                        has_edges,
+                        card_el,
+                    )
+                    .into_any_element(),
+                )
             })
             .collect();
+
+        // Paint data for canvas background dots + bezier edges + filled arrowheads
+        let paint_edges: Vec<_> = edge_draw_list
+            .iter()
+            .map(|(geom, _, is_active)| (*geom, *is_active))
+            .collect();
+
+        let zoom_pct = (viewport.zoom * 100.0).round() as i32;
 
         div()
             .id("neoneplay-canvas")
@@ -184,34 +449,45 @@ impl NeonePlayApp {
                     }
                 }),
             )
+            // Smooth mouse-cursor-anchored multiplicative zoom!
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                let delta = match event.delta {
-                    gpui::ScrollDelta::Lines(p) => p.y * 0.08,
+                let mx: f32 = event.position.x.into();
+                let my: f32 = event.position.y.into();
+                let raw_step = match event.delta {
+                    gpui::ScrollDelta::Lines(p) => p.y * 0.12,
                     gpui::ScrollDelta::Pixels(p) => {
                         let py: f32 = p.y.into();
-                        py * 0.002
+                        py * 0.0028
                     }
                 };
-                this.viewport.zoom = (this.viewport.zoom + delta).clamp(0.25, 2.5);
-                cx.notify();
+                if raw_step.abs() < 1e-5 {
+                    return;
+                }
+                let factor = raw_step.clamp(-0.6, 0.6).exp();
+                if zoom_viewport_at(&mut this.viewport, mx, my, factor) {
+                    cx.notify();
+                }
             }))
-            // Layer 1: GPU-painted dotted grid + floating bezier edges + arrowheads
+            // Layer 1: GPU-painted dotted grid + floating cubic Bézier edges + filled dart arrowheads
             .child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        // Draw dotted background grid (optimized 32px spacing + skip when occluded by modal for 120fps animations!)
                         let bw: f32 = bounds.size.width.into();
                         let bh: f32 = bounds.size.height.into();
                         let bx: f32 = bounds.origin.x.into();
                         let by: f32 = bounds.origin.y.into();
 
                         if !modal_open {
-                            // Double step smoothly when zoomed out so dot quad count stays bounded at every zoom level
+                            // Scale grid spacing cleanly with zoom, doubling when zoomed far out
                             let mut step = 32.0 * viewport.zoom;
-                            while step < 28.0 {
+                            while step < 22.0 {
                                 step *= 2.0;
                             }
+                            while step > 88.0 {
+                                step *= 0.5;
+                            }
+                            let dot_sz = (2.0 * viewport.zoom).clamp(1.25, 2.5);
                             let ox = viewport.x.rem_euclid(step);
                             let oy = viewport.y.rem_euclid(step);
 
@@ -221,7 +497,7 @@ impl NeonePlayApp {
                                 while x < bw {
                                     let dot_bounds = gpui::Bounds {
                                         origin: point(px(bx + x), px(by + y)),
-                                        size: gpui::size(px(2.0), px(2.0)),
+                                        size: gpui::size(px(dot_sz), px(dot_sz)),
                                     };
                                     window.paint_quad(gpui::fill(dot_bounds, dot_color));
                                     x += step;
@@ -230,36 +506,51 @@ impl NeonePlayApp {
                             }
                         }
 
-                        // Draw floating cubic bezier edges + arrowheads
-                        for (anchors, _label) in &edge_draw_list {
-                            let sx = bx + anchors.sx * viewport.zoom + viewport.x;
-                            let sy = by + anchors.sy * viewport.zoom + viewport.y;
-                            let tx = bx + anchors.tx * viewport.zoom + viewport.x;
-                            let ty = by + anchors.ty * viewport.zoom + viewport.y;
-                            let dx = (tx - sx) * 0.45;
+                        // Draw floating cubic Bézier edges, origin anchor dots, and filled dart arrowheads
+                        for (geom, is_active) in &paint_edges {
+                            let color = if *is_active {
+                                edge_active_stroke
+                            } else {
+                                edge_stroke
+                            };
+                            let stroke_w = if *is_active {
+                                geom.stroke_width * 1.2
+                            } else {
+                                geom.stroke_width
+                            };
 
-                            let mut builder = PathBuilder::stroke(px(2.5 * viewport.zoom.max(0.6)));
-                            builder.move_to(point(px(sx), px(sy)));
-                            builder.cubic_bezier_to(
-                                point(px(tx), px(ty)),
-                                point(px(sx + dx), px(sy)),
-                                point(px(tx - dx), px(ty)),
-                            );
+                            let p0 = point(px(bx + geom.p0.0), px(by + geom.p0.1));
+                            let c1 = point(px(bx + geom.ctrl1.0), px(by + geom.ctrl1.1));
+                            let c2 = point(px(bx + geom.ctrl2.0), px(by + geom.ctrl2.1));
+                            let end = point(px(bx + geom.line_end.0), px(by + geom.line_end.1));
+
+                            let mut builder = PathBuilder::stroke(px(stroke_w));
+                            builder.move_to(p0);
+                            builder.cubic_bezier_to(end, c1, c2);
                             if let Ok(path) = builder.build() {
-                                window.paint_path(path, edge_stroke);
+                                window.paint_path(path, color);
                             }
 
-                            // Arrowhead at target
-                            let angle = (ty - sy).atan2(tx - sx);
-                            let head_len = 10.0 * viewport.zoom.max(0.6);
-                            let a1 = angle + 2.65;
-                            let a2 = angle - 2.65;
-                            let mut arrow = PathBuilder::stroke(px(2.5 * viewport.zoom.max(0.6)));
-                            arrow.move_to(point(px(tx + head_len * a1.cos()), px(ty + head_len * a1.sin())));
-                            arrow.line_to(point(px(tx), px(ty)));
-                            arrow.line_to(point(px(tx + head_len * a2.cos()), px(ty + head_len * a2.sin())));
+                            // Crisp source anchor dot
+                            paint_filled_dot(
+                                window,
+                                bx + geom.p0.0,
+                                by + geom.p0.1,
+                                geom.dot_radius,
+                                color,
+                            );
+
+                            // Crisp filled dart arrowhead aligned to exact arrival tangent
+                            let dart = [
+                                point(px(bx + geom.tip.0), px(by + geom.tip.1)),
+                                point(px(bx + geom.arrow_left.0), px(by + geom.arrow_left.1)),
+                                point(px(bx + geom.arrow_notch.0), px(by + geom.arrow_notch.1)),
+                                point(px(bx + geom.arrow_right.0), px(by + geom.arrow_right.1)),
+                            ];
+                            let mut arrow = PathBuilder::fill();
+                            arrow.add_polygon(&dart, true);
                             if let Ok(path) = arrow.build() {
-                                window.paint_path(path, edge_stroke);
+                                window.paint_path(path, color);
                             }
                         }
                     },
@@ -282,7 +573,7 @@ impl NeonePlayApp {
                         .child(
                             div()
                                 .p_6()
-                                .rounded_3xl()
+                                .rounded_2xl()
                                 .bg(theme.card_bg)
                                 .border_1()
                                 .border_color(theme.card_border)
@@ -291,20 +582,25 @@ impl NeonePlayApp {
                                 .flex()
                                 .flex_col()
                                 .gap_3()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     div()
                                         .text_lg()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .child("Welcome to NE:ONE Play (ONE Record 2026-07)"),
+                                        .text_color(theme.text_primary)
+                                        .child("Welcome to NE:ONE Play"),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(theme.text_secondary)
-                                        .child("Paste any ONE Record Logistics Object URI into the search bar above and click Add, or click ⚙ to configure your NE:ONE servers (with persistent connections, auto-renewing tokens, and OIDC/SAML SSO)."),
+                                        .child("Paste any ONE Record Logistics Object URI into the search bar above to inspect its graph, or configure your NE:ONE servers to create and edit objects live."),
                                 )
                                 .child(
                                     div()
+                                        .pt_1()
                                         .flex()
                                         .gap_2()
                                         .child(
@@ -313,14 +609,14 @@ impl NeonePlayApp {
                                                 .cursor_pointer()
                                                 .px_4()
                                                 .py_2()
-                                                .rounded_full()
+                                                .rounded_lg()
                                                 .bg(theme.accent)
                                                 .hover(|s| s.bg(theme.accent_hover))
                                                 .text_color(rgb(0xffffff))
                                                 .text_sm()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.active_menu = Some(MenuTab::Servers);
-                                                    cx.notify();
+                                                    this.open_menu(MenuTab::Servers, cx);
                                                 }))
                                                 .child("Configure Servers"),
                                         )
@@ -330,14 +626,16 @@ impl NeonePlayApp {
                                                 .cursor_pointer()
                                                 .px_4()
                                                 .py_2()
-                                                .rounded_full()
+                                                .rounded_lg()
                                                 .bg(theme.pill_bg)
                                                 .border_1()
                                                 .border_color(theme.card_border)
+                                                .hover(|s| s.bg(theme.card_border))
+                                                .text_color(theme.text_primary)
                                                 .text_sm()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.active_menu = Some(MenuTab::Create);
-                                                    cx.notify();
+                                                    this.open_menu(MenuTab::Create, cx);
                                                 }))
                                                 .child("Create Logistics Object"),
                                         ),
@@ -345,9 +643,9 @@ impl NeonePlayApp {
                         ),
                 )
             })
-            // Layer 4: LOCard nodes
+            // Layer 4: Proportionally scaled, z-ordered LOCard nodes
             .children(card_elements)
-            // Layer 5: Bottom-left Zoom Controls (1-to-1 with ReactFlow <Controls />)
+            // Layer 5: Bottom-left Zoom & Fit Controls (center-anchored zoom!)
             .child(
                 div()
                     .absolute()
@@ -361,100 +659,245 @@ impl NeonePlayApp {
                     .p_1()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_0p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .id("zoom-in")
                             .cursor_pointer()
-                            .size(px(28.0))
+                            .w(px(40.0))
+                            .h(px(28.0))
                             .rounded_lg()
                             .hover(|s| s.bg(theme.pill_bg))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.viewport.zoom = (this.viewport.zoom * 1.2).min(2.5);
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if zoom_viewport_at(
+                                    &mut this.viewport,
+                                    vw * 0.5,
+                                    vh * 0.5,
+                                    1.2,
+                                ) {
+                                    cx.notify();
+                                }
                             }))
                             .child("+"),
                     )
                     .child(
                         div()
-                            .id("zoom-out")
+                            .id("zoom-reset")
                             .cursor_pointer()
-                            .size(px(28.0))
-                            .rounded_lg()
+                            .w(px(40.0))
+                            .h(px(24.0))
+                            .rounded_md()
                             .hover(|s| s.bg(theme.pill_bg))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.viewport.zoom = (this.viewport.zoom / 1.2).max(0.25);
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let factor = 1.0 / this.viewport.zoom.max(0.01);
+                                if zoom_viewport_at(
+                                    &mut this.viewport,
+                                    vw * 0.5,
+                                    vh * 0.5,
+                                    factor,
+                                ) {
+                                    cx.notify();
+                                }
                             }))
-                            .child("−"),
+                            .child(format!("{zoom_pct}%")),
                     )
                     .child(
                         div()
-                            .id("zoom-reset")
+                            .id("zoom-out")
                             .cursor_pointer()
-                            .size(px(28.0))
+                            .w(px(40.0))
+                            .h(px(28.0))
                             .rounded_lg()
                             .hover(|s| s.bg(theme.pill_bg))
-                            .text_xs()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.viewport = Default::default();
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if zoom_viewport_at(
+                                    &mut this.viewport,
+                                    vw * 0.5,
+                                    vh * 0.5,
+                                    1.0 / 1.2,
+                                ) {
+                                    cx.notify();
+                                }
                             }))
-                            .child("1:1"),
-                    ),
+                            .child("−"),
+                    )
+                    .when(!self.nodes.is_empty(), |el| {
+                        el.child(div().w(px(28.0)).h(px(1.0)).my_0p5().bg(theme.card_border))
+                            .child(
+                                div()
+                                    .id("zoom-fit")
+                                    .cursor_pointer()
+                                    .w(px(40.0))
+                                    .h(px(26.0))
+                                    .rounded_lg()
+                                    .hover(|s| s.bg(theme.pill_bg))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next_vp = {
+                                            let heights = this.measured_card_heights.borrow();
+                                            fit_viewport_to_nodes(&this.nodes, &heights, vw, vh)
+                                        };
+                                        this.viewport = next_vp;
+                                        this.persist_config();
+                                        cx.notify();
+                                    }))
+                                    .child("Fit"),
+                            )
+                    }),
             )
-            // Layer 6: Bottom-right MiniMap (1-to-1 with ReactFlow <MiniMap />)
+            // Layer 6: Auto-fitted interactive MiniMap with live viewport lens
             .when(!self.nodes.is_empty(), |el| {
-                let mini_nodes: Vec<_> = self
-                    .nodes
-                    .values()
-                    .map(|n| {
-                        let color = self
-                            .find_server_for_uri(&n.uri)
-                            .map(|s| parse_hex_color(&s.color))
-                            .unwrap_or(theme.accent);
-                        (n.position, color)
-                    })
-                    .collect();
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom_4()
-                        .right_4()
-                        .w(px(160.0))
-                        .h(px(100.0))
-                        .rounded_xl()
-                        .bg(theme.card_bg)
-                        .border_1()
-                        .border_color(theme.card_border)
-                        .shadow_md()
-                        .overflow_hidden()
-                        .children(mini_nodes.into_iter().map(|(pos, color)| {
-                            let mx = (pos.x * 0.05 + 40.0).clamp(4.0, 144.0);
-                            let my = (pos.y * 0.05 + 25.0).clamp(4.0, 88.0);
-                            div()
-                                .absolute()
-                                .left(px(mx))
-                                .top(px(my))
-                                .w(px(14.0))
-                                .h(px(8.0))
-                                .rounded_sm()
-                                .bg(color)
-                        })),
-                )
+                el.child(self.render_minimap(vw, vh, cx))
             })
     }
 
-    /// 1-to-1 `LOCard` component matching `src/components/Canvas/LOCard.js` + `PropList.js`.
+    fn render_minimap(&self, vw: f32, vh: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let viewport = self.viewport;
+        const MAP_W: f32 = 176.0;
+        const MAP_H: f32 = 112.0;
+        const PAD: f32 = 10.0;
+
+        // World bounds = union of all nodes AND current visible viewport
+        let vp_min_x = -viewport.x / viewport.zoom;
+        let vp_min_y = -viewport.y / viewport.zoom;
+        let vp_max_x = (vw - viewport.x) / viewport.zoom;
+        let vp_max_y = (vh - viewport.y) / viewport.zoom;
+
+        let mut min_x = vp_min_x;
+        let mut min_y = vp_min_y;
+        let mut max_x = vp_max_x;
+        let mut max_y = vp_max_y;
+
+        let mut mini_nodes = Vec::with_capacity(self.nodes.len());
+        for (uri, n) in &self.nodes {
+            let h = self.node_world_height(uri, n);
+            min_x = min_x.min(n.position.x);
+            min_y = min_y.min(n.position.y);
+            max_x = max_x.max(n.position.x + CARD_WIDTH);
+            max_y = max_y.max(n.position.y + h);
+            let color = self
+                .find_server_for_uri(uri)
+                .map(|s| parse_hex_color(&s.color))
+                .unwrap_or(theme.accent);
+            mini_nodes.push((n.position.x, n.position.y, CARD_WIDTH, h, color));
+        }
+
+        let span_x = (max_x - min_x).max(400.0);
+        let span_y = (max_y - min_y).max(260.0);
+        let scale = ((MAP_W - PAD * 2.0) / span_x).min((MAP_H - PAD * 2.0) / span_y);
+        let draw_w = span_x * scale;
+        let draw_h = span_y * scale;
+        let off_x = (MAP_W - draw_w) * 0.5;
+        let off_y = (MAP_H - draw_h) * 0.5;
+
+        let to_map = move |wx: f32, wy: f32| -> (f32, f32) {
+            (off_x + (wx - min_x) * scale, off_y + (wy - min_y) * scale)
+        };
+
+        let (vx0, vy0) = to_map(vp_min_x, vp_min_y);
+        let (vx1, vy1) = to_map(vp_max_x, vp_max_y);
+        let lens_x = vx0.clamp(2.0, MAP_W - 10.0);
+        let lens_y = vy0.clamp(2.0, MAP_H - 10.0);
+        let lens_w = (vx1 - vx0).clamp(10.0, MAP_W - lens_x - 2.0);
+        let lens_h = (vy1 - vy0).clamp(8.0, MAP_H - lens_y - 2.0);
+
+        div()
+            .id("canvas-minimap")
+            .absolute()
+            .bottom_4()
+            .right_4()
+            .w(px(MAP_W))
+            .h(px(MAP_H))
+            .rounded_xl()
+            .bg(theme.card_bg)
+            .border_1()
+            .border_color(theme.card_border)
+            .shadow_md()
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    // Pan viewport center toward the clicked minimap location
+                    let vp_sz = window.viewport_size();
+                    let cur_vw: f32 = vp_sz.width.into();
+                    let cur_vh: f32 = vp_sz.height.into();
+                    let click_x: f32 = event.position.x.into();
+                    let click_y: f32 = event.position.y.into();
+                    let local_x = click_x - (cur_vw - 16.0 - MAP_W);
+                    let local_y = click_y - (cur_vh - 16.0 - MAP_H);
+                    let world_x = min_x + (local_x - off_x) / scale;
+                    let world_y = min_y + (local_y - off_y) / scale;
+                    this.viewport.x = cur_vw * 0.5 - world_x * this.viewport.zoom;
+                    this.viewport.y = (cur_vh + HEADER_HEIGHT) * 0.5 - world_y * this.viewport.zoom;
+                    this.persist_config();
+                    cx.notify();
+                }),
+            )
+            // Scaled node thumbnails
+            .children(mini_nodes.into_iter().map(move |(nx, ny, nw, nh, color)| {
+                let (mx, my) = to_map(nx, ny);
+                let mw = (nw * scale).max(6.0);
+                let mh = (nh * scale).max(4.0);
+                div()
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(mw))
+                    .h(px(mh))
+                    .rounded_xs()
+                    .bg(color)
+            }))
+            // Live viewport rectangle lens
+            .child(
+                div()
+                    .absolute()
+                    .left(px(lens_x))
+                    .top(px(lens_y))
+                    .w(px(lens_w))
+                    .h(px(lens_h))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme.accent)
+                    .bg(rgba(0x7c3aed1a)),
+            )
+    }
+
+    /// Clean, proportionally-scaled `LOCard` component following Refactoring UI principles:
+    /// - All controls live cleanly inside the rounded card frame (no awkwardly hanging side blobs).
+    /// - Crisp text truncation (`min_w_0` + `truncate()`) in compact views, full wrapping when expanded.
+    /// - Clean embedded object section headers (no raw `_:b1` blank-node IDs) & CodeList short codes.
+    /// - Full inline Edit mode: edit existing values, stage deletes with undo, and add new properties
+    ///   from the active ONE Record ontology (plus custom properties & CodeList pickers).
     fn render_lo_card(
         &self,
         node: &LoNodeState,
@@ -478,7 +921,9 @@ impl NeonePlayApp {
         let sx = node.position.x * self.viewport.zoom + self.viewport.x;
         let sy = node.position.y * self.viewport.zoom + self.viewport.y;
         let is_selected = self.hub.selected_nodes.contains(&node.uri);
+        let is_focused_card = self.hub.selected_lo_uri.as_deref() == Some(node.uri.as_str());
 
+        let uri_card_focus = node.uri.clone();
         let uri_drag = node.uri.clone();
         let uri_copy = node.uri.clone();
         let uri_expand = node.uri.clone();
@@ -490,62 +935,100 @@ impl NeonePlayApp {
         let uri_delete = node.uri.clone();
         let uri_audit = node.uri.clone();
         let uri_history = node.uri.clone();
+        let uri_history_rev = node.uri.clone();
+        let uri_history_diff = node.uri.clone();
         let uri_select = node.uri.clone();
+        let uri_add_toggle = node.uri.clone();
         let diff_count = node.last_diffs.len();
+        let staged_count = node.staged_changes.len();
 
         let type_name = node.type_short_name();
         let rev_label = node
             .response
             .as_ref()
-            .and_then(|r| r.latest_revision)
-            .map(|r| format!("rv. {r}"));
-        let last_mod = node
+            .and_then(|r| r.revision.or(r.latest_revision))
+            .map(|r| {
+                if node.is_older_revision() {
+                    format!("v{r} · old")
+                } else {
+                    format!("v{r}")
+                }
+            });
+        let last_mod_short = node
             .response
             .as_ref()
-            .and_then(|r| r.last_modified.clone());
+            .and_then(|r| r.last_modified.as_deref())
+            .map(format_timestamp_short);
         let link_count = node.links.len();
         let is_older = node.is_older_revision();
         let expansion = node.expansion;
         let in_edit = node.in_edit;
+        let is_adding_here = self.card_editor.adding_on_card.as_deref() == Some(node.uri.as_str());
+
+        let border_color = if highlighted {
+            theme.warning
+        } else if in_edit || is_selected {
+            theme.accent
+        } else if is_focused_card {
+            theme.accent_border
+        } else {
+            theme.card_border
+        };
 
         div()
-            .id(gpui::ElementId::Name(format!("card-{}", node.uri).into()))
+            .id(ElementId::Name(format!("card-{}", node.uri).into()))
             .absolute()
             .left(px(sx))
             .top(px(sy))
-            .w(px(CARD_WIDTH))
+            .w(r(CARD_WIDTH))
             .rounded_xl()
             .bg(theme.card_bg)
-            .border_2()
-            .border_color(if highlighted {
-                theme.warning
-            } else if is_selected {
-                theme.accent_hover
-            } else {
-                theme.card_border
-            })
+            .when(highlighted || is_selected || in_edit, |el| el.border_2())
+            .when(!(highlighted || is_selected || in_edit), |el| el.border_1())
+            .border_color(border_color)
             .shadow_lg()
-            // Header row (drag handle)
+            .overflow_hidden()
+            // Never let clicks inside a card pan the canvas underneath
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let moved_front = this.bring_node_to_front(&uri_card_focus);
+                    let changed_sel =
+                        this.hub.selected_lo_uri.as_deref() != Some(uri_card_focus.as_str());
+                    if changed_sel {
+                        this.hub.selected_lo_uri = Some(uri_card_focus.clone());
+                    }
+                    if moved_front || changed_sel {
+                        cx.notify();
+                    }
+                }),
+            )
+            // Card Header (drag handle + double-click to expand/collapse)
             .child(
                 div()
-                    .id(gpui::ElementId::Name(format!("hdr-{}", node.uri).into()))
-                    .relative()
+                    .id(ElementId::Name(format!("hdr-{}", node.uri).into()))
                     .w_full()
-                    .h(px(110.0))
-                    .rounded_t_xl()
                     .bg(if node.error.is_some() {
                         theme.card_error_bg
                     } else {
                         theme.card_header_bg
                     })
-                    .border_b_1()
-                    .border_color(theme.card_border)
+                    .when(expansion != ExpansionState::Closed, |el| {
+                        el.border_b_1().border_color(theme.card_border)
+                    })
                     .flex()
                     .cursor_grab()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
+                            this.bring_node_to_front(&uri_drag);
+                            this.hub.selected_lo_uri = Some(uri_drag.clone());
+                            if event.click_count >= 2 {
+                                this.toggle_card_expansion(&uri_drag, cx);
+                                return;
+                            }
                             let mx: f32 = event.position.x.into();
                             let my: f32 = event.position.y.into();
                             if let Some(n) = this.nodes.get(&uri_drag) {
@@ -557,61 +1040,64 @@ impl NeonePlayApp {
                                     world_y - n.position.y,
                                 ));
                             }
-                            this.hub.selected_lo_uri = Some(uri_drag.clone());
                             cx.notify();
                         }),
                     )
-                    // Colored left organization stripe (1-to-1 with LOCard.js)
-                    .child(
-                        div()
-                            .w(px(12.0))
-                            .h_full()
-                            .rounded_tl_xl()
-                            .bg(stripe_color),
-                    )
-                    // Main header content
+                    // Sleek organization color stripe cleanly flush inside card frame
+                    .child(div().w(r(5.0)).flex_shrink_0().bg(stripe_color))
+                    // Main header content (3 crisp rows, zero overflow)
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .px_3()
-                            .py_2()
+                            .py_2p5()
                             .flex()
                             .flex_col()
-                            .justify_between()
-                            .overflow_hidden()
-                            // Top row: Icon + LO: Type + rv. badge + multi-select checkbox
+                            .gap_1p5()
+                            // Row 1: Checkbox + Bold Type Title + [Diff, Version, Reload]
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
-                                            .gap_1p5()
-                                            .overflow_hidden()
+                                            .gap_2()
                                             .child(
                                                 div()
-                                                    .id(gpui::ElementId::Name(
+                                                    .id(ElementId::Name(
                                                         format!("sel-{}", node.uri).into(),
                                                     ))
                                                     .cursor_pointer()
-                                                    .size(px(18.0))
+                                                    .flex_shrink_0()
+                                                    .size(r(16.0))
                                                     .rounded_sm()
                                                     .border_1()
-                                                    .border_color(theme.accent)
+                                                    .border_color(if is_selected {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.input_border
+                                                    })
                                                     .bg(if is_selected {
                                                         theme.accent
                                                     } else {
-                                                        rgba(0x00000000)
+                                                        theme.card_bg
                                                     })
                                                     .text_xs()
                                                     .text_color(rgb(0xffffff))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if !this
                                                             .hub
@@ -628,260 +1114,436 @@ impl NeonePlayApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_base()
-                                                    .font_weight(gpui::FontWeight::NORMAL)
-                                                    .child("LO:"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .child(if node.loading {
-                                                        "Loading...".to_string()
-                                                    } else if node.error.is_some() {
-                                                        "Error".to_string()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if node.error.is_some() {
+                                                        theme.danger_text
                                                     } else {
-                                                        type_name
+                                                        theme.text_primary
+                                                    })
+                                                    .truncate()
+                                                    .child(if node.loading && node.response.is_none() {
+                                                        "Loading…".to_string()
+                                                    } else if node.error.is_some()
+                                                        && node.response.is_none()
+                                                    {
+                                                        "Failed to load".to_string()
+                                                    } else {
+                                                        type_name.clone()
                                                     }),
                                             ),
                                     )
-                                    .when(diff_count > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(theme.warning)
-                                                .text_color(rgb(0xffffff))
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .child(format!("Δ {diff_count}")),
-                                        )
-                                    })
-                                    .when_some(rev_label, |el, rv| {
-                                        el.child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_lg()
-                                                .bg(theme.pill_bg)
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .child(rv),
-                                        )
-                                    }),
-                            )
-                            // Middle row: Org Name + Copyable Short @id
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
+                                    // Right action cluster: neatly aligned inside header
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .child(org_name),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .when(diff_count > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("diff-{}", node.uri).into(),
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .bg(theme.warning_soft)
+                                                        .text_color(theme.warning_text)
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.hub.selected_lo_uri =
+                                                                    Some(uri_history_diff.clone());
+                                                                this.history_mode =
+                                                                    HistoryViewMode::SelectedItem;
+                                                                this.open_menu(
+                                                                    MenuTab::History,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(format!("Δ{diff_count}")),
+                                                )
+                                            })
+                                            .when_some(rev_label, |el, rv| {
+                                                el.child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("rev-pill-{}", node.uri).into(),
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .bg(if is_older {
+                                                            theme.warning_soft
+                                                        } else {
+                                                            theme.pill_bg
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_older {
+                                                            theme.warning
+                                                        } else {
+                                                            theme.card_border
+                                                        })
+                                                        .hover(|s| s.bg(theme.card_border))
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if is_older {
+                                                            theme.warning_text
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.hub.selected_lo_uri =
+                                                                    Some(uri_history_rev.clone());
+                                                                this.history_mode =
+                                                                    HistoryViewMode::SelectedItem;
+                                                                this.open_menu(
+                                                                    MenuTab::History,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(rv),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("reload-{}", node.uri).into(),
+                                                    ))
+                                                    .cursor_pointer()
+                                                    .size(r(24.0))
+                                                    .rounded_md()
+                                                    .bg(theme.card_bg)
+                                                    .border_1()
+                                                    .border_color(theme.card_border)
+                                                    .hover(|s| s.bg(theme.pill_bg))
+                                                    .text_xs()
+                                                    .text_color(if node.loading {
+                                                        theme.accent_text
+                                                    } else {
+                                                        theme.text_secondary
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.fetch_lo(uri_reload.clone(), None, cx);
+                                                    }))
+                                                    .child(if node.loading { "…" } else { "↻" }),
+                                            ),
+                                    ),
+                            )
+                            // Row 2: Org Name + Copyable Short ID chip
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .size(r(7.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(stripe_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text_secondary)
+                                                    .truncate()
+                                                    .child(org_name),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .id(gpui::ElementId::Name(
+                                            .id(ElementId::Name(
                                                 format!("copy-{}", node.uri).into(),
                                             ))
                                             .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .max_w(r(160.0))
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded_sm()
+                                            .rounded_md()
                                             .bg(theme.pill_bg)
                                             .hover(|s| s.bg(theme.card_border))
                                             .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .text_color(theme.text_muted)
+                                            .truncate()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     uri_copy.clone(),
                                                 ));
-                                                this.show_toast("Copied URI to clipboard", false, cx);
+                                                this.show_toast(
+                                                    "Copied URI to clipboard",
+                                                    false,
+                                                    cx,
+                                                );
                                             }))
                                             .child(node.short_id()),
                                     ),
                             )
-                            // Bottom row: Last-modified + Expand chevron
+                            // Row 3: Timestamp / Error + Inline Links Action + Expand Toggle
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_xs()
-                                            .text_color(theme.text_muted)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(
-                                                node.error
-                                                    .clone()
-                                                    .or(last_mod)
-                                                    .unwrap_or_default(),
-                                            ),
+                                            .text_color(if node.error.is_some() {
+                                                theme.danger_text
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .truncate()
+                                            .child(if let Some(ref err) = node.error {
+                                                err.clone()
+                                            } else if node.loading {
+                                                "Refreshing…".to_string()
+                                            } else {
+                                                last_mod_short.unwrap_or_else(|| {
+                                                    format!("{} fields", node.rows.len())
+                                                })
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .id(gpui::ElementId::Name(
-                                                format!("exp-{}", node.uri).into(),
-                                            ))
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .hover(|s| s.bg(theme.pill_bg))
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(n) = this.nodes.get_mut(&uri_expand) {
-                                                    n.prev_body_height = match n.expansion {
-                                                        ExpansionState::Closed => 0.0,
-                                                        ExpansionState::Folded => 240.0,
-                                                        ExpansionState::Expanded => 420.0,
-                                                    };
-                                                    n.expansion = n.expansion.next();
-                                                    n.expand_anim_seq =
-                                                        n.expand_anim_seq.wrapping_add(1);
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(match expansion {
-                                                ExpansionState::Closed => "⌄",
-                                                ExpansionState::Folded => "›",
-                                                ExpansionState::Expanded => "⌃",
-                                            }),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .when(link_count > 0 && !is_older, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("links-{}", node.uri).into(),
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .bg(theme.accent_soft)
+                                                        .border_1()
+                                                        .border_color(theme.accent_border)
+                                                        .hover(|s| {
+                                                            s.bg(theme.accent)
+                                                                .text_color(rgb(0xffffff))
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.accent_text)
+                                                        .whitespace_nowrap()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.spawn_linked_objects(
+                                                                    &uri_links, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(if link_count == 1 {
+                                                            "1 link ↗".to_string()
+                                                        } else {
+                                                            format!("{link_count} links ↗")
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("exp-{}", node.uri).into(),
+                                                    ))
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(theme.pill_bg)
+                                                    .border_1()
+                                                    .border_color(theme.card_border)
+                                                    .hover(|s| s.bg(theme.card_border))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text_secondary)
+                                                    .whitespace_nowrap()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_card_expansion(&uri_expand, cx);
+                                                    }))
+                                                    .child(match expansion {
+                                                        ExpansionState::Closed => "Details ▾",
+                                                        ExpansionState::Folded => "More ▾",
+                                                        ExpansionState::Expanded => "Hide ▴",
+                                                    }),
+                                            ),
                                     ),
                             ),
-                    )
-                    // Right-edge floating action pills (Links count + Reload) — 1-to-1 with LOCard.js!
-                    .when(link_count > 0 && !is_older, |el| {
-                        el.child(
-                            div()
-                                .id(gpui::ElementId::Name(format!("links-{}", node.uri).into()))
-                                .cursor_pointer()
-                                .absolute()
-                                .right(px(-18.0))
-                                .top(px(12.0))
-                                .px_2()
-                                .py_1()
-                                .rounded_full()
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.card_border)
-                                .shadow_md()
-                                .hover(|s| s.bg(theme.pill_bg))
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.spawn_linked_objects(&uri_links, cx);
-                                }))
-                                .child(format!("{link_count} ⛓")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(gpui::ElementId::Name(format!("reload-{}", node.uri).into()))
-                            .cursor_pointer()
-                            .absolute()
-                            .right(px(-14.0))
-                            .top(px(52.0))
-                            .size(px(26.0))
-                            .rounded_full()
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.card_border)
-                            .shadow_md()
-                            .hover(|s| s.bg(theme.pill_bg))
-                            .text_xs()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.fetch_lo(uri_reload.clone(), None, cx);
-                            }))
-                            .child("↻"),
                     ),
             )
-            // Expanded Property List & Card Action Footer (200ms smooth height + opacity transition + scrollable overflow)
+            // Expanded Property List, Inline Add/Edit Composer & Action Footer
             .when(expansion != ExpansionState::Closed, |el| {
-                let target_h = if expansion == ExpansionState::Folded {
-                    200.0
+                let target_props_h = if expansion == ExpansionState::Folded {
+                    210.0
                 } else {
-                    380.0
+                    390.0
                 };
                 let from_h = node.prev_body_height;
-                let to_h = target_h + 64.0;
+                let to_h = target_props_h + if is_adding_here { 310.0 } else { 110.0 };
+                let fade_in = from_h <= 1.0;
                 let card_uri = node.uri.clone();
-                let diff_map: std::collections::HashMap<&str, &neoneplay_core::FieldDiff> =
+                let diff_map: HashMap<&str, &neoneplay_core::FieldDiff> =
                     if node.last_diffs.is_empty() {
-                        std::collections::HashMap::new()
+                        HashMap::new()
                     } else {
                         node.last_diffs
                             .iter()
                             .map(|d| (d.row_id.as_str(), d))
                             .collect()
                     };
-                let anim_id = gpui::ElementId::Name(
+                let anim_id = ElementId::Name(
                     format!("card-exp-{}-{}", node.uri, node.expand_anim_seq).into(),
                 );
+
+                // Collect staged additions in deterministic display order
+                let mut staged_adds: Vec<(&String, &neoneplay_core::StagedChange)> = node
+                    .staged_changes
+                    .iter()
+                    .filter(|(_, ch)| ch.op == StagedOp::Add)
+                    .collect();
+                staged_adds.sort_by(|a, b| a.1.label.cmp(&b.1.label).then_with(|| a.0.cmp(b.0)));
+
                 el.child(
                     div()
                         .w_full()
                         .p_3()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        // Scrollable property rows (borrows &node.rows with O(1) diff lookup — zero Vec clones per frame)
+                        .gap_2p5()
+                        // Full wrapped error callout when a fetch error exists
+                        .when_some(node.error.clone(), |body, err| {
+                            body.child(
+                                div()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(theme.danger_soft)
+                                    .text_xs()
+                                    .text_color(theme.danger_text)
+                                    .whitespace_normal()
+                                    .child(err),
+                            )
+                        })
+                        // Scrollable property rows (stops scroll propagation so wheel never zooms canvas!)
                         .child(
                             div()
-                                .id(gpui::ElementId::Name(format!("props-{}", node.uri).into()))
+                                .id(ElementId::Name(format!("props-{}", node.uri).into()))
                                 .w_full()
-                                .max_h(px(target_h))
+                                .max_h(r(target_props_h))
                                 .overflow_y_scroll()
+                                .on_scroll(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .children(node.rows.iter().take(40).map(|row| {
-                                    let indent_px = px((row.indentation as f32) * 12.0);
-                                    let target_uri = row.value.clone();
-                                    let edge_label = row.label.clone();
-                                    let src_uri = card_uri.clone();
-                                    let del_row = if in_edit && !row.is_embedded_obj {
-                                        Some(row.clone())
-                                    } else {
-                                        None
-                                    };
-                                    let del_src = card_uri.clone();
-                                    let row_diff = diff_map.get(row.id.as_str()).copied();
-                                    let row_bg = match row_diff.map(|d| d.kind) {
-                                        Some(FieldDiffKind::Added) => rgba(0x22c55e28),
-                                        Some(FieldDiffKind::Modified) => rgba(0xf59e0b28),
-                                        Some(FieldDiffKind::Removed) => rgba(0xef444428),
-                                        None => rgba(0x00000000),
-                                    };
-                                    let diff_hint = row_diff.map(|d| match d.kind {
-                                        FieldDiffKind::Added => "+ NEW".to_string(),
-                                        FieldDiffKind::Modified => format!(
-                                            "was: {}",
-                                            d.old_value.as_deref().unwrap_or("")
-                                        ),
-                                        FieldDiffKind::Removed => "- DEL".to_string(),
-                                    });
-
+                                .when(
+                                    node.rows.is_empty() && staged_adds.is_empty() && node.error.is_none(),
+                                    |list| {
+                                        list.child(
+                                            div()
+                                                .w_full()
+                                                .py_3()
+                                                .px_2()
+                                                .rounded_md()
+                                                .bg(theme.pill_bg)
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .text_center()
+                                                .child(if node.loading {
+                                                    "Loading properties…"
+                                                } else {
+                                                    "No properties on this object yet."
+                                                }),
+                                        )
+                                    },
+                                )
+                                .children(node.rows.iter().map(|row| {
+                                    self.render_property_row(
+                                        &card_uri,
+                                        node,
+                                        row,
+                                        expansion,
+                                        in_edit,
+                                        diff_map.get(row.id.as_str()).copied(),
+                                        cx,
+                                    )
+                                }))
+                                // Staged new property rows (visible immediately with green +ADD badge & undo)
+                                .children(staged_adds.into_iter().map(|(key, ch)| {
+                                    let undo_uri = card_uri.clone();
+                                    let undo_key = key.clone();
+                                    let display_val =
+                                        if ch.new_value.starts_with(neoneplay_ontology::CODE_LISTS_NS)
+                                        {
+                                            short_iri_name(&ch.new_value)
+                                        } else {
+                                            ch.new_value.clone()
+                                        };
                                     div()
                                         .w_full()
-                                        .pl(indent_px)
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(row_bg)
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.success_soft)
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -889,90 +1551,106 @@ impl NeonePlayApp {
                                         .text_xs()
                                         .child(
                                             div()
-                                                .w(px(140.0))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(if row.is_valid {
-                                                    theme.text_primary
-                                                } else {
-                                                    theme.danger
-                                                })
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(if row.array_index > 0 {
-                                                    format!("{} [{}]:", row.label, row.array_index)
-                                                } else {
-                                                    format!("{}:", row.label)
-                                                }),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1()
+                                                        .rounded_sm()
+                                                        .bg(theme.success)
+                                                        .text_color(rgb(0xffffff))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .child("+ADD"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .max_w(r(110.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.success_text)
+                                                        .truncate()
+                                                        .child(format!("{}:", ch.label)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_color(theme.text_primary)
+                                                        .truncate()
+                                                        .child(display_val),
+                                                ),
                                         )
-                                        .child(if row.is_external_lo {
+                                        .child(
                                             div()
-                                                .id(gpui::ElementId::Name(
-                                                    format!("open-{}", row.id).into(),
+                                                .id(ElementId::Name(
+                                                    format!("undo-add-{key}").into(),
                                                 ))
                                                 .cursor_pointer()
-                                                .px_2p5()
+                                                .flex_shrink_0()
+                                                .px_1p5()
                                                 .py_0p5()
-                                                .rounded_full()
-                                                .bg(theme.pill_bg)
-                                                .hover(|s| s.bg(theme.accent_soft))
+                                                .rounded_md()
+                                                .hover(|s| s.bg(theme.card_bg))
+                                                .text_color(theme.success_text)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.spawn_single_link(
-                                                        &src_uri,
-                                                        target_uri.clone(),
-                                                        edge_label.clone(),
-                                                        cx,
+                                                    this.undo_staged_change(
+                                                        &undo_uri, &undo_key, cx,
                                                     );
                                                 }))
-                                                .child("open")
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .flex_1()
-                                                .text_color(theme.text_secondary)
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(match diff_hint {
-                                                    Some(h) => format!("{} ({h})", row.value),
-                                                    None => row.value.clone(),
-                                                })
-                                                .into_any_element()
-                                        })
-                                        .when_some(del_row, |r_el, del_row| {
-                                            r_el.child(
-                                                div()
-                                                    .id(gpui::ElementId::Name(
-                                                        format!("del-{}", del_row.id).into(),
-                                                    ))
-                                                    .cursor_pointer()
-                                                    .px_1p5()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(theme.danger)
-                                                    .text_color(theme.danger)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(n) = this.nodes.get_mut(&del_src) {
-                                                            n.staged_changes.insert(
-                                                                del_row.id.clone(),
-                                                                StagedChange {
-                                                                    op: StagedOp::Delete,
-                                                                    parent_iri: del_row.parent_iri.clone(),
-                                                                    predicate_iri: del_row.predicate_iri.clone(),
-                                                                    label: del_row.label.clone(),
-                                                                    datatype_iri: del_row.datatype_iri.clone(),
-                                                                    old_value: del_row.value.clone(),
-                                                                    new_value: String::new(),
-                                                                    embedded_class: None,
-                                                                },
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                                    .child("×"),
-                                            )
-                                        })
+                                                .child("×"),
+                                        )
                                 })),
                         )
-                        // Footer action toolbar (Events, Edit/Commit, Audit Trail, Revert, Remove Card)
+                        // Inline "+ Add Property" button or Ontology-Aware Add Property Composer (in Edit mode)
+                        .when(in_edit, |body| {
+                            if is_adding_here {
+                                body.child(self.render_add_property_composer(
+                                    &node.uri,
+                                    &type_name,
+                                    cx,
+                                ))
+                            } else {
+                                body.child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("add-prop-btn-{}", node.uri).into(),
+                                        ))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .py_1p5()
+                                        .px_2p5()
+                                        .rounded_lg()
+                                        .bg(theme.pill_bg)
+                                        .border_1()
+                                        .border_color(theme.card_border)
+                                        .hover(|s| {
+                                            s.bg(theme.accent_soft)
+                                                .border_color(theme.accent_border)
+                                                .text_color(theme.accent_text)
+                                        })
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_secondary)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_add_property(
+                                                uri_add_toggle.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("+ Add Property"),
+                                )
+                            }
+                        })
+                        // Footer action toolbar
                         .child(
                             div()
                                 .pt_2()
@@ -981,7 +1659,7 @@ impl NeonePlayApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_1()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .flex()
@@ -990,17 +1668,20 @@ impl NeonePlayApp {
                                         .when(!in_edit && !is_older, |b| {
                                             b.child(
                                                 div()
-                                                    .id(gpui::ElementId::Name(
+                                                    .id(ElementId::Name(
                                                         format!("evt-{}", node.uri).into(),
                                                     ))
                                                     .cursor_pointer()
                                                     .px_2()
                                                     .py_1()
                                                     .rounded_lg()
+                                                    .bg(theme.card_bg)
                                                     .border_1()
-                                                    .border_color(theme.input_border)
+                                                    .border_color(theme.card_border)
                                                     .hover(|s| s.bg(theme.pill_bg))
                                                     .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.load_events_for_lo(
                                                             uri_events.clone(),
@@ -1011,28 +1692,46 @@ impl NeonePlayApp {
                                             )
                                         })
                                         .when(!is_older, |b| {
+                                            let commit_ready = in_edit && staged_count > 0;
                                             b.child(
                                                 div()
-                                                    .id(gpui::ElementId::Name(
+                                                    .id(ElementId::Name(
                                                         format!("edit-{}", node.uri).into(),
                                                     ))
                                                     .cursor_pointer()
-                                                    .px_2()
+                                                    .px_2p5()
                                                     .py_1()
                                                     .rounded_lg()
-                                                    .bg(if in_edit {
+                                                    .bg(if commit_ready {
                                                         theme.accent
+                                                    } else if in_edit {
+                                                        theme.pill_bg
                                                     } else {
-                                                        rgba(0x00000000)
+                                                        theme.card_bg
                                                     })
                                                     .border_1()
-                                                    .border_color(theme.input_border)
-                                                    .text_color(if in_edit {
+                                                    .border_color(if commit_ready {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.card_border
+                                                    })
+                                                    .hover(move |s| {
+                                                        if commit_ready {
+                                                            s.bg(theme.accent_hover)
+                                                        } else {
+                                                            s.bg(theme.pill_bg)
+                                                        }
+                                                    })
+                                                    .text_color(if commit_ready {
                                                         rgb(0xffffff)
+                                                    } else if in_edit {
+                                                        theme.text_muted
                                                     } else {
                                                         theme.text_primary
                                                     })
                                                     .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .whitespace_nowrap()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let commit = this
                                                             .nodes
@@ -1044,41 +1743,43 @@ impl NeonePlayApp {
                                                                 uri_edit.clone(),
                                                                 cx,
                                                             );
-                                                        } else if let Some(n) =
-                                                            this.nodes.get_mut(&uri_edit)
-                                                        {
-                                                            n.in_edit = true;
-                                                            cx.notify();
+                                                        } else {
+                                                            this.start_edit_node(
+                                                                uri_edit.clone(),
+                                                                cx,
+                                                            );
                                                         }
                                                     }))
                                                     .child(if in_edit {
-                                                        "Commit PATCH"
+                                                        if staged_count > 0 {
+                                                            format!("Commit ({staged_count})")
+                                                        } else {
+                                                            "Done".to_string()
+                                                        }
                                                     } else {
-                                                        "Edit"
+                                                        "Edit".to_string()
                                                     }),
                                             )
                                         })
                                         .when(in_edit, |b| {
                                             b.child(
                                                 div()
-                                                    .id(gpui::ElementId::Name(
+                                                    .id(ElementId::Name(
                                                         format!("rev-{}", node.uri).into(),
                                                     ))
                                                     .cursor_pointer()
                                                     .px_2()
                                                     .py_1()
                                                     .rounded_lg()
+                                                    .bg(theme.card_bg)
                                                     .border_1()
-                                                    .border_color(theme.input_border)
+                                                    .border_color(theme.card_border)
+                                                    .hover(|s| s.bg(theme.pill_bg))
                                                     .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text_secondary)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(n) =
-                                                            this.nodes.get_mut(&uri_revert)
-                                                        {
-                                                            n.in_edit = false;
-                                                            n.staged_changes.clear();
-                                                        }
-                                                        cx.notify();
+                                                        this.cancel_edit_node(&uri_revert, cx);
                                                     }))
                                                     .child("Cancel"),
                                             )
@@ -1092,44 +1793,52 @@ impl NeonePlayApp {
                                         .when(!in_edit, |b| {
                                             b.child(
                                                 div()
-                                                    .id(gpui::ElementId::Name(
+                                                    .id(ElementId::Name(
                                                         format!("hist-{}", node.uri).into(),
                                                     ))
                                                     .cursor_pointer()
                                                     .px_2()
                                                     .py_1()
                                                     .rounded_lg()
+                                                    .bg(theme.card_bg)
                                                     .border_1()
-                                                    .border_color(theme.input_border)
+                                                    .border_color(theme.card_border)
                                                     .hover(|s| s.bg(theme.pill_bg))
                                                     .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text_secondary)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.hub.selected_lo_uri =
                                                             Some(uri_history.clone());
                                                         this.history_mode =
                                                             HistoryViewMode::SelectedItem;
-                                                        this.active_menu = Some(MenuTab::History);
-                                                        cx.notify();
+                                                        this.open_menu(MenuTab::History, cx);
                                                     }))
                                                     .child("History"),
                                             )
                                             .child(
                                                 div()
-                                                    .id(gpui::ElementId::Name(
+                                                    .id(ElementId::Name(
                                                         format!("aud-{}", node.uri).into(),
                                                     ))
                                                     .cursor_pointer()
                                                     .px_2()
                                                     .py_1()
                                                     .rounded_lg()
-                                                    .bg(theme.accent)
-                                                    .hover(|s| s.bg(theme.accent_hover))
-                                                    .text_color(rgb(0xffffff))
+                                                    .bg(theme.accent_soft)
+                                                    .border_1()
+                                                    .border_color(theme.accent_border)
+                                                    .hover(|s| {
+                                                        s.bg(theme.accent)
+                                                            .text_color(rgb(0xffffff))
+                                                    })
+                                                    .text_color(theme.accent_text)
                                                     .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.history_mode =
                                                             HistoryViewMode::ServerAuditTrail;
-                                                        this.active_menu = Some(MenuTab::History);
+                                                        this.open_menu(MenuTab::History, cx);
                                                         this.load_audit_trail(
                                                             uri_audit.clone(),
                                                             cx,
@@ -1139,31 +1848,706 @@ impl NeonePlayApp {
                                             )
                                         })
                                         .when(in_edit, |b| {
+                                            // §2.8.1: De-emphasized destructive action on far right
                                             b.child(
                                                 div()
-                                                    .id(gpui::ElementId::Name(
+                                                    .id(ElementId::Name(
                                                         format!("rm-{}", node.uri).into(),
                                                     ))
                                                     .cursor_pointer()
                                                     .px_2()
                                                     .py_1()
                                                     .rounded_lg()
-                                                    .bg(theme.danger)
-                                                    .text_color(rgb(0xffffff))
+                                                    .bg(theme.danger_soft)
+                                                    .hover(|s| {
+                                                        s.bg(theme.danger)
+                                                            .text_color(rgb(0xffffff))
+                                                    })
+                                                    .text_color(theme.danger_text)
                                                     .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .whitespace_nowrap()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.remove_node(&uri_delete, cx);
                                                     }))
-                                                    .child("Remove Card"),
+                                                    .child("Remove"),
                                             )
                                         }),
                                 ),
                         )
                         .with_animation(anim_id, transition_200ms(), move |body, t| {
-                            let cur_h = from_h + (to_h - from_h) * t;
-                            body.max_h(px(cur_h)).overflow_hidden().opacity(t)
+                            let op = if fade_in { t } else { 1.0 };
+                            if t < 0.999 {
+                                let cur_h = from_h + (to_h - from_h) * t;
+                                body.max_h(r(cur_h)).overflow_hidden().opacity(op)
+                            } else {
+                                body.opacity(1.0)
+                            }
                         }),
                 )
             })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_property_row(
+        &self,
+        card_uri: &str,
+        node: &LoNodeState,
+        row: &neoneplay_core::PropertyRow,
+        expansion: ExpansionState,
+        in_edit: bool,
+        row_diff: Option<&neoneplay_core::FieldDiff>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme();
+        let indent_r = r((row.indentation as f32) * 12.0);
+        let label_text = if row.array_index > 0 {
+            format!("{} [{}]", row.label, row.array_index)
+        } else {
+            row.label.clone()
+        };
+
+        // Clean section sub-header for embedded objects (never shows raw `_:b1` blank node IDs!)
+        if row.is_embedded_obj {
+            let class_name = format_display_value(row);
+            return div()
+                .w_full()
+                .pl(indent_r)
+                .pt_1()
+                .pb_0p5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(label_text),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme.pill_bg)
+                        .text_color(theme.text_muted)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(class_name),
+                )
+                .into_any_element();
+        }
+
+        let staged = node.staged_changes.get(&row.id);
+        let is_staged_delete = staged.map(|s| s.op == StagedOp::Delete).unwrap_or(false);
+        let is_staged_change = staged.map(|s| s.op == StagedOp::Change).unwrap_or(false);
+        let editing_this_row = in_edit
+            && self
+                .card_editor
+                .editing_row
+                .as_ref()
+                .map(|(u, r_id)| u == card_uri && r_id == &row.id)
+                .unwrap_or(false);
+
+        let row_bg = if is_staged_delete {
+            theme.danger_soft
+        } else if is_staged_change {
+            theme.warning_soft
+        } else {
+            match row_diff.map(|d| d.kind) {
+                Some(FieldDiffKind::Added) => theme.success_soft,
+                Some(FieldDiffKind::Modified) => theme.warning_soft,
+                Some(FieldDiffKind::Removed) => theme.danger_soft,
+                None => rgba(0x00000000),
+            }
+        };
+
+        let display_val = if let Some(ch) = staged.filter(|s| s.op == StagedOp::Change) {
+            if ch.new_value.starts_with(neoneplay_ontology::CODE_LISTS_NS) {
+                short_iri_name(&ch.new_value)
+            } else {
+                ch.new_value.clone()
+            }
+        } else {
+            format_display_value(row)
+        };
+
+        let is_code_list = row.value.starts_with(neoneplay_ontology::CODE_LISTS_NS);
+        let target_already_open = row.is_external_lo && self.nodes.contains_key(&row.value);
+
+        let src_uri = card_uri.to_string();
+        let row_clone_edit = row.clone();
+        let row_clone_del = row.clone();
+        let row_clone_save = row.clone();
+        let undo_uri = card_uri.to_string();
+        let undo_id = row.id.clone();
+        let edit_uri = card_uri.to_string();
+        let save_uri = card_uri.to_string();
+        let del_uri = card_uri.to_string();
+        let copy_val = row.value.clone();
+        let row_id_copy = row.id.clone();
+        let current_edit_val = staged
+            .filter(|s| s.op == StagedOp::Change)
+            .map(|s| s.new_value.clone())
+            .unwrap_or_else(|| row.value.clone());
+
+        let row_diff_hint = row_diff.map(|d| match d.kind {
+            FieldDiffKind::Added => "+ new".to_string(),
+            FieldDiffKind::Modified => format!("was {}", d.old_value.as_deref().unwrap_or("")),
+            FieldDiffKind::Removed => "removed".to_string(),
+        });
+
+        div()
+            .w_full()
+            .pl(indent_r)
+            .child(
+                div()
+                    .w_full()
+                    .px_1p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(row_bg)
+                    .when(row.indentation > 0, |el| {
+                        el.border_l_2().border_color(theme.card_border).pl_2()
+                    })
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    // Property label column
+                    .child(
+                        div()
+                            .w(r((118.0 - (row.indentation as f32 * 8.0)).clamp(76.0, 118.0)))
+                            .flex_shrink_0()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if !row.is_valid || is_staged_delete {
+                                theme.danger_text
+                            } else {
+                                theme.text_secondary
+                            })
+                            .truncate()
+                            .child(format!("{label_text}:")),
+                    )
+                    // Value / Inline Input / External Link column
+                    .child(if editing_this_row {
+                        let key_save_uri = save_uri.clone();
+                        let key_save_row = row_clone_save.clone();
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .on_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                    match event.keystroke.key.as_str() {
+                                        "enter" => {
+                                            this.stage_edit_row(
+                                                key_save_uri.clone(),
+                                                &key_save_row,
+                                                cx,
+                                            );
+                                        }
+                                        "escape" => {
+                                            this.card_editor.editing_row = None;
+                                            cx.notify();
+                                        }
+                                        _ => {}
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.card_editor.edit_row_value.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("save-row-{}", row.id).into()))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(theme.accent)
+                                    .hover(|s| s.bg(theme.accent_hover))
+                                    .text_color(rgb(0xffffff))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stage_edit_row(save_uri.clone(), &row_clone_save, cx);
+                                    }))
+                                    .child("✓"),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("cancel-row-{}", row.id).into()))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(theme.pill_bg)
+                                    .hover(|s| s.bg(theme.card_border))
+                                    .text_color(theme.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.card_editor.editing_row = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            )
+                            .into_any_element()
+                    } else if row.is_external_lo && !is_staged_delete {
+                        let target_uri = row.value.clone();
+                        let edge_label = row.label.clone();
+                        let short_target = short_uri_tail(&row.value);
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("open-{}", row.id).into()))
+                                    .cursor_pointer()
+                                    .max_w_full()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(if target_already_open {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.pill_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if target_already_open {
+                                        theme.accent_border
+                                    } else {
+                                        theme.card_border
+                                    })
+                                    .hover(|s| {
+                                        s.bg(theme.accent_soft)
+                                            .border_color(theme.accent_border)
+                                            .text_color(theme.accent_text)
+                                    })
+                                    .text_color(if target_already_open {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .truncate()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.spawn_single_link(
+                                            &src_uri,
+                                            target_uri.clone(),
+                                            edge_label.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(format!("{short_target} ↗")),
+                            )
+                            .into_any_element()
+                    } else if is_code_list && !is_staged_delete && !is_staged_change {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("val-{row_id_copy}").into()))
+                                    .cursor_pointer()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(theme.pill_bg)
+                                    .border_1()
+                                    .border_color(theme.card_border)
+                                    .text_color(theme.text_primary)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_val.clone(),
+                                        ));
+                                        this.show_toast("Copied code-list URI", false, cx);
+                                    }))
+                                    .child(display_val),
+                            )
+                            .into_any_element()
+                    } else {
+                        let val_el = div()
+                            .id(ElementId::Name(format!("val-{row_id_copy}").into()))
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(if is_staged_delete {
+                                theme.danger_text
+                            } else {
+                                theme.text_primary
+                            })
+                            .when(expansion == ExpansionState::Folded, |el| el.truncate())
+                            .when(expansion == ExpansionState::Expanded, |el| {
+                                el.whitespace_normal()
+                            })
+                            .when(!in_edit, |el| {
+                                el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_val.clone(),
+                                    ));
+                                    this.show_toast("Copied value to clipboard", false, cx);
+                                }))
+                            })
+                            .child(if is_staged_delete {
+                                format!("{display_val} (delete)")
+                            } else if is_staged_change {
+                                format!("{display_val} (was {})", row.value)
+                            } else if let Some(hint) = row_diff_hint {
+                                format!("{display_val} ({hint})")
+                            } else {
+                                display_val
+                            });
+                        val_el.into_any_element()
+                    })
+                    // Inline Edit / Delete / Undo buttons when in Edit mode
+                    .when(in_edit && !editing_this_row, |r_el| {
+                        if is_staged_delete || is_staged_change {
+                            r_el.child(
+                                div()
+                                    .id(ElementId::Name(format!("undo-{}", row.id).into()))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.card_border)
+                                    .hover(|s| s.bg(theme.pill_bg))
+                                    .text_color(theme.text_secondary)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.undo_staged_change(&undo_uri, &undo_id, cx);
+                                    }))
+                                    .child("Undo"),
+                            )
+                        } else {
+                            let row_id_e = row_clone_edit.id.clone();
+                            r_el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .flex_shrink_0()
+                                    .when(row.is_editable, |acts| {
+                                        acts.child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("edit-row-{}", row.id).into(),
+                                                ))
+                                                .cursor_pointer()
+                                                .px_1()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .hover(|s| s.bg(theme.pill_bg))
+                                                .text_color(theme.text_secondary)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.start_edit_row(
+                                                            edit_uri.clone(),
+                                                            row_id_e.clone(),
+                                                            current_edit_val.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("✎"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("del-{}", row.id).into(),
+                                            ))
+                                            .cursor_pointer()
+                                            .px_1()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .hover(|s| {
+                                                s.bg(theme.danger_soft)
+                                                    .text_color(theme.danger_text)
+                                            })
+                                            .text_color(theme.text_muted)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stage_delete_row(
+                                                    &del_uri,
+                                                    &row_clone_del,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("×"),
+                                    ),
+                            )
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Ontology-aware inline Add Property composer inside a card in Edit mode.
+    fn render_add_property_composer(
+        &self,
+        card_uri: &str,
+        class_name: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+        let query = self
+            .card_editor
+            .add_prop_query
+            .read(cx)
+            .text()
+            .trim()
+            .to_lowercase();
+
+        // Pull valid properties for this class from the active composed ontology
+        let mut class_props = self.ontology.properties_for_class(class_name);
+        if class_props.is_empty() {
+            class_props = self
+                .ontology
+                .properties
+                .values()
+                .filter(|p| !p.deprecated)
+                .collect();
+            class_props.sort_by(|a, b| a.local_name.cmp(&b.local_name));
+        }
+
+        let suggestions: Vec<(String, String, String, Option<String>)> = class_props
+            .into_iter()
+            .filter(|p| {
+                query.is_empty()
+                    || p.local_name.to_lowercase().contains(&query)
+                    || p.label.to_lowercase().contains(&query)
+            })
+            .take(8)
+            .map(|p| {
+                let dtype = p
+                    .ranges
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("{XSD_NS}string"));
+                let hint = p.ranges.first().map(|r| short_iri_name(r));
+                (p.iri.clone(), p.local_name.clone(), dtype, hint)
+            })
+            .collect();
+
+        // If the selected property's range matches a ONE Record CodeList, surface clickable code chips!
+        let code_chips: Vec<(String, String)> = self
+            .card_editor
+            .selected_prop_range_hint
+            .as_deref()
+            .map(|hint| {
+                self.ontology
+                    .code_list_values(hint)
+                    .iter()
+                    .take(8)
+                    .map(|cv| (cv.code.clone(), cv.iri.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let uri_stage = card_uri.to_string();
+        let uri_stage_key = card_uri.to_string();
+        let selected_label = self.card_editor.selected_prop_label.clone();
+
+        div()
+            .w_full()
+            .p_2p5()
+            .rounded_lg()
+            .bg(theme.pill_bg)
+            .border_1()
+            .border_color(theme.card_border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        this.stage_add_property(uri_stage_key.clone(), cx);
+                    }
+                    "escape" => {
+                        this.card_editor.adding_on_card = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child("Add Property"),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("close-add-{card_uri}").into()))
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .hover(|s| s.bg(theme.card_border))
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.card_editor.adding_on_card = None;
+                                cx.notify();
+                            }))
+                            .child("Close"),
+                    ),
+            )
+            // Property filter / name input
+            .child(self.card_editor.add_prop_query.clone())
+            // Ontology property suggestion chips
+            .when(!suggestions.is_empty(), |box_el| {
+                box_el.child(
+                    div()
+                        .id(ElementId::Name(format!("prop-sugg-{card_uri}").into()))
+                        .w_full()
+                        .max_h(r(104.0))
+                        .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(suggestions.into_iter().map(|(iri, label, dtype, hint)| {
+                            let is_picked = selected_label == label;
+                            let chip_hint = hint.clone().unwrap_or_else(|| "string".into());
+                            let label_display = label.clone();
+                            div()
+                                .id(ElementId::Name(format!("pick-{card_uri}-{label}").into()))
+                                .cursor_pointer()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(if is_picked {
+                                    theme.accent_soft
+                                } else {
+                                    theme.card_bg
+                                })
+                                .border_1()
+                                .border_color(if is_picked {
+                                    theme.accent_border
+                                } else {
+                                    theme.card_border
+                                })
+                                .hover(|s| {
+                                    s.bg(theme.accent_soft)
+                                        .border_color(theme.accent_border)
+                                })
+                                .text_xs()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_add_property(
+                                        iri.clone(),
+                                        label.clone(),
+                                        dtype.clone(),
+                                        hint.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_picked {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(label_display),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(format!("· {chip_hint}")),
+                                )
+                        })),
+                )
+            })
+            // Value input
+            .child(self.card_editor.add_prop_value.clone())
+            // Optional CodeList quick-pick chips
+            .when(!code_chips.is_empty(), |box_el| {
+                box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(code_chips.into_iter().map(|(code, iri)| {
+                            div()
+                                .id(ElementId::Name(format!("code-{card_uri}-{code}").into()))
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.card_border)
+                                .hover(|s| {
+                                    s.bg(theme.accent_soft)
+                                        .border_color(theme.accent_border)
+                                })
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.card_editor
+                                        .add_prop_value
+                                        .update(cx, |inp, cx| inp.set_value(iri.clone(), cx));
+                                    cx.notify();
+                                }))
+                                .child(code)
+                        })),
+                )
+            })
+            // Stage Add button
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("stage-add-{card_uri}").into()))
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1()
+                            .rounded_lg()
+                            .bg(theme.accent)
+                            .hover(|s| s.bg(theme.accent_hover))
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stage_add_property(uri_stage.clone(), cx);
+                            }))
+                            .child("Stage Add"),
+                    ),
+            )
     }
 }

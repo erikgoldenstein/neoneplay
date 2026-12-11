@@ -144,10 +144,12 @@ impl Render for SimpleTextInput {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
                     window.focus(&this.focus_handle, cx);
                 }),
             )
             .w_full()
+            .min_w_0()
             .px_3()
             .py_1p5()
             .rounded_lg()

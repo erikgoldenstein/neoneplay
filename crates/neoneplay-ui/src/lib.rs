@@ -16,16 +16,21 @@ use neoneplay_auth::{AuthCredentials, AuthMethod, SecretBundle, ServerConfig, To
 use neoneplay_core::{
     CanvasDocument, CanvasEdge, CanvasPoint, CanvasViewport, ChangeHistoryEntry,
     CreateAccessDelegationInput, CreateLogisticsEventInput, CreateSubscriptionInput,
-    CreateVerificationInput, HistorySource, LoSnapshot, OneRecordClient, RequestStatus,
-    build_change_payload, diff_property_rows, flatten_properties, jsonld::is_valid_http_url,
+    CreateVerificationInput, HistorySource, LoSnapshot, OneRecordClient, PropertyRow,
+    RequestStatus, StagedChange, StagedOp, build_change_payload, diff_property_rows,
+    flatten_properties,
+    jsonld::{expand_iri, is_valid_http_url},
 };
-use neoneplay_ontology::{CustomOntologySource, OntologyRegistry, OntologyVersion};
+use neoneplay_ontology::{CustomOntologySource, OntologyRegistry, OntologyVersion, XSD_NS};
 use neoneplay_storage::AppConfig;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use uuid::Uuid;
 
 use crate::state::{
-    CARD_WIDTH, HistoryViewMode, HubState, LoNodeState, MenuTab, ToastMessage, WorkflowSubTab,
+    CARD_WIDTH, ExpansionState, HistoryViewMode, HubState, LoNodeState, MenuTab, ToastMessage,
+    WorkflowSubTab, short_iri_name,
 };
 use crate::text_input::SimpleTextInput;
 use crate::theme::{Theme, transition_200ms};
@@ -102,6 +107,19 @@ pub struct ModalForms {
     pub network_json_input: Entity<SimpleTextInput>,
 }
 
+/// Inline card property editor state (add new properties from ontology + edit existing values).
+pub struct CardEditorState {
+    pub adding_on_card: Option<String>,
+    pub add_prop_query: Entity<SimpleTextInput>,
+    pub add_prop_value: Entity<SimpleTextInput>,
+    pub selected_prop_iri: Option<String>,
+    pub selected_prop_label: String,
+    pub selected_prop_datatype: String,
+    pub selected_prop_range_hint: Option<String>,
+    pub editing_row: Option<(String, String)>,
+    pub edit_row_value: Entity<SimpleTextInput>,
+}
+
 /// Root GPUI view for NE:ONE Play.
 pub struct NeonePlayApp {
     pub config: AppConfig,
@@ -114,17 +132,22 @@ pub struct NeonePlayApp {
     pub viewport: CanvasViewport,
     pub dragging_node: Option<(String, f32, f32)>,
     pub panning_canvas: Option<(f32, f32)>,
+    /// Actual world-space card heights measured during GPUI `prepaint` for pixel-exact edge anchors.
+    pub measured_card_heights: Rc<RefCell<HashMap<String, f32>>>,
+    pub next_z_index: u64,
     pub active_menu: Option<MenuTab>,
     pub prev_menu_tab: MenuTab,
     pub closing_menu: Option<MenuTab>,
     pub menu_anim_seq: u64,
     pub tab_anim_seq: u64,
     pub watch_anim_seq: u64,
+    pub live_watch_gen: u64,
     pub theme_anim_seq: u64,
     pub history_mode: HistoryViewMode,
     pub workflow_tab: WorkflowSubTab,
     pub server_form: ServerForm,
     pub modal_forms: ModalForms,
+    pub card_editor: CardEditorState,
     pub hub: HubState,
     pub toast: Option<ToastMessage>,
 }
@@ -196,6 +219,25 @@ impl NeonePlayApp {
             network_json_input: cx.new(|cx| SimpleTextInput::new("Paste nf-*.json network payload to restore...", false, cx)),
         };
 
+        let card_editor = CardEditorState {
+            adding_on_card: None,
+            add_prop_query: cx
+                .new(|cx| SimpleTextInput::new("Search or enter property...", false, cx)),
+            add_prop_value: cx.new(|cx| SimpleTextInput::new("Property value...", false, cx)),
+            selected_prop_iri: None,
+            selected_prop_label: String::new(),
+            selected_prop_datatype: format!("{XSD_NS}string"),
+            selected_prop_range_hint: None,
+            editing_row: None,
+            edit_row_value: cx.new(|cx| SimpleTextInput::new("New value...", false, cx)),
+        };
+
+        cx.observe(&search_input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&modal_forms.create_lo_filter, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&card_editor.add_prop_query, |_, _, cx| cx.notify())
+            .detach();
+
         let ontology = OntologyRegistry::compose(
             &config.enabled_ontology_versions,
             &config.custom_ontologies,
@@ -212,17 +254,21 @@ impl NeonePlayApp {
             viewport: CanvasViewport::default(),
             dragging_node: None,
             panning_canvas: None,
+            measured_card_heights: Rc::new(RefCell::new(HashMap::new())),
+            next_z_index: 1,
             active_menu: None,
             prev_menu_tab: MenuTab::Servers,
             closing_menu: None,
             menu_anim_seq: 0,
             tab_anim_seq: 0,
             watch_anim_seq: 0,
+            live_watch_gen: 0,
             theme_anim_seq: 0,
             history_mode: HistoryViewMode::AllOpenData,
             workflow_tab: WorkflowSubTab::ActionRequests,
             server_form,
             modal_forms,
+            card_editor,
             hub: HubState::default(),
             toast: None,
         };
@@ -263,12 +309,28 @@ impl NeonePlayApp {
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        let id = Uuid::new_v4();
         self.toast = Some(ToastMessage {
-            id: Uuid::new_v4(),
+            id,
             text: text.into(),
             is_error,
         });
         cx.notify();
+
+        if !is_error {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.toast.as_ref().map(|t| t.id) == Some(id) {
+                        app.toast = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -342,12 +404,316 @@ impl NeonePlayApp {
             self.show_toast("Please enter a valid http(s) ONE Record URI", true, cx);
             return;
         }
-        self.nodes
-            .entry(uri.clone())
-            .or_insert_with(|| LoNodeState::new(uri.clone(), pos));
+        let z = self.next_z_index;
+        self.next_z_index = self.next_z_index.wrapping_add(1);
+        self.nodes.entry(uri.clone()).or_insert_with(|| {
+            let mut n = LoNodeState::new(uri.clone(), pos);
+            n.z_index = z;
+            n
+        });
         self.hub.selected_lo_uri = Some(uri.clone());
         self.persist_config();
         self.fetch_lo(uri, None, cx);
+        cx.notify();
+    }
+
+    pub fn bring_node_to_front(&mut self, uri: &str) -> bool {
+        if let Some(node) = self.nodes.get_mut(uri)
+            && node.z_index < self.next_z_index
+        {
+            self.next_z_index = self.next_z_index.wrapping_add(1);
+            node.z_index = self.next_z_index;
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_card_expansion(&mut self, uri: &str, cx: &mut Context<Self>) {
+        if let Some(n) = self.nodes.get_mut(uri) {
+            n.prev_body_height = match n.expansion {
+                ExpansionState::Closed => 0.0,
+                ExpansionState::Folded => 260.0,
+                ExpansionState::Expanded => 440.0,
+            };
+            n.expansion = n.expansion.next();
+            n.expand_anim_seq = n.expand_anim_seq.wrapping_add(1);
+            if n.expansion == ExpansionState::Closed {
+                if self.card_editor.adding_on_card.as_deref() == Some(uri) {
+                    self.card_editor.adding_on_card = None;
+                }
+                if self
+                    .card_editor
+                    .editing_row
+                    .as_ref()
+                    .map(|(u, _)| u.as_str())
+                    == Some(uri)
+                {
+                    self.card_editor.editing_row = None;
+                }
+            }
+        }
+        self.bring_node_to_front(uri);
+        cx.notify();
+    }
+
+    pub fn start_edit_node(&mut self, uri: String, cx: &mut Context<Self>) {
+        if let Some(n) = self.nodes.get_mut(&uri) {
+            n.in_edit = true;
+            if n.expansion == ExpansionState::Closed {
+                n.prev_body_height = 0.0;
+                n.expansion = ExpansionState::Folded;
+                n.expand_anim_seq = n.expand_anim_seq.wrapping_add(1);
+            }
+        }
+        self.bring_node_to_front(&uri);
+        cx.notify();
+    }
+
+    pub fn cancel_edit_node(&mut self, uri: &str, cx: &mut Context<Self>) {
+        if let Some(n) = self.nodes.get_mut(uri) {
+            n.in_edit = false;
+            n.staged_changes.clear();
+        }
+        if self.card_editor.adding_on_card.as_deref() == Some(uri) {
+            self.card_editor.adding_on_card = None;
+        }
+        if self
+            .card_editor
+            .editing_row
+            .as_ref()
+            .map(|(u, _)| u.as_str())
+            == Some(uri)
+        {
+            self.card_editor.editing_row = None;
+        }
+        cx.notify();
+    }
+
+    pub fn open_add_property(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.card_editor.adding_on_card.as_deref() == Some(uri.as_str()) {
+            self.card_editor.adding_on_card = None;
+            cx.notify();
+            return;
+        }
+        self.card_editor.editing_row = None;
+        self.card_editor.adding_on_card = Some(uri.clone());
+        self.card_editor.selected_prop_iri = None;
+        self.card_editor.selected_prop_label.clear();
+        self.card_editor.selected_prop_datatype = format!("{XSD_NS}string");
+        self.card_editor.selected_prop_range_hint = None;
+        self.card_editor
+            .add_prop_query
+            .update(cx, |inp, cx| inp.set_value("", cx));
+        self.card_editor
+            .add_prop_value
+            .update(cx, |inp, cx| inp.set_value("", cx));
+        let fh = self.card_editor.add_prop_query.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        self.bring_node_to_front(&uri);
+        cx.notify();
+    }
+
+    pub fn select_add_property(
+        &mut self,
+        prop_iri: String,
+        label: String,
+        datatype_iri: String,
+        range_hint: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.card_editor.selected_prop_iri = Some(prop_iri);
+        self.card_editor.selected_prop_label = label.clone();
+        self.card_editor.selected_prop_datatype = datatype_iri;
+        self.card_editor.selected_prop_range_hint = range_hint;
+        self.card_editor
+            .add_prop_query
+            .update(cx, |inp, cx| inp.set_value(label, cx));
+        let fh = self.card_editor.add_prop_value.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub fn stage_add_property(&mut self, uri: String, cx: &mut Context<Self>) {
+        let query = self
+            .card_editor
+            .add_prop_query
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let value = self
+            .card_editor
+            .add_prop_value
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+
+        if query.is_empty() {
+            self.show_toast("Select or enter a property name first", true, cx);
+            return;
+        }
+        if value.is_empty() {
+            self.show_toast("Enter a value for the new property", true, cx);
+            return;
+        }
+
+        let (predicate_iri, label, datatype_iri) = if self
+            .card_editor
+            .selected_prop_iri
+            .is_some()
+            && self.card_editor.selected_prop_label.eq_ignore_ascii_case(&query)
+        {
+            (
+                self.card_editor.selected_prop_iri.clone().unwrap(),
+                self.card_editor.selected_prop_label.clone(),
+                self.card_editor.selected_prop_datatype.clone(),
+            )
+        } else if let Some(prop) = self.ontology.find_property(&query) {
+            let dtype = prop
+                .ranges
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("{XSD_NS}string"));
+            (prop.iri.clone(), prop.local_name.clone(), dtype)
+        } else {
+            let iri = expand_iri(&query);
+            let dtype = if is_valid_http_url(&value) {
+                format!("{XSD_NS}anyURI")
+            } else {
+                format!("{XSD_NS}string")
+            };
+            (iri.clone(), short_iri_name(&iri), dtype)
+        };
+
+        let change_key = format!("add::{}::{}", predicate_iri, Uuid::new_v4());
+        if let Some(n) = self.nodes.get_mut(&uri) {
+            n.staged_changes.insert(
+                change_key,
+                StagedChange {
+                    op: StagedOp::Add,
+                    parent_iri: uri.clone(),
+                    predicate_iri,
+                    label: label.clone(),
+                    datatype_iri,
+                    old_value: String::new(),
+                    new_value: value,
+                    embedded_class: None,
+                },
+            );
+        }
+
+        // Clear value & property selection so user can immediately add another or click Commit
+        self.card_editor.selected_prop_iri = None;
+        self.card_editor.selected_prop_label.clear();
+        self.card_editor.selected_prop_range_hint = None;
+        self.card_editor
+            .add_prop_query
+            .update(cx, |inp, cx| inp.set_value("", cx));
+        self.card_editor
+            .add_prop_value
+            .update(cx, |inp, cx| inp.set_value("", cx));
+        self.show_toast(format!("Staged +{label} (click Commit PATCH to apply)"), false, cx);
+        cx.notify();
+    }
+
+    pub fn start_edit_row(
+        &mut self,
+        uri: String,
+        row_id: String,
+        current_val: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.card_editor.adding_on_card = None;
+        self.card_editor.editing_row = Some((uri.clone(), row_id));
+        self.card_editor
+            .edit_row_value
+            .update(cx, |inp, cx| inp.set_value(current_val, cx));
+        let fh = self.card_editor.edit_row_value.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        self.bring_node_to_front(&uri);
+        cx.notify();
+    }
+
+    pub fn stage_edit_row(&mut self, uri: String, row: &PropertyRow, cx: &mut Context<Self>) {
+        let new_val = self
+            .card_editor
+            .edit_row_value
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if let Some(n) = self.nodes.get_mut(&uri) {
+            if new_val == row.value {
+                n.staged_changes.remove(&row.id);
+            } else if new_val.is_empty() {
+                n.staged_changes.insert(
+                    row.id.clone(),
+                    StagedChange {
+                        op: StagedOp::Delete,
+                        parent_iri: row.parent_iri.clone(),
+                        predicate_iri: row.predicate_iri.clone(),
+                        label: row.label.clone(),
+                        datatype_iri: row.datatype_iri.clone(),
+                        old_value: row.value.clone(),
+                        new_value: String::new(),
+                        embedded_class: None,
+                    },
+                );
+            } else {
+                n.staged_changes.insert(
+                    row.id.clone(),
+                    StagedChange {
+                        op: StagedOp::Change,
+                        parent_iri: row.parent_iri.clone(),
+                        predicate_iri: row.predicate_iri.clone(),
+                        label: row.label.clone(),
+                        datatype_iri: row.datatype_iri.clone(),
+                        old_value: row.value.clone(),
+                        new_value: new_val,
+                        embedded_class: None,
+                    },
+                );
+            }
+        }
+        self.card_editor.editing_row = None;
+        cx.notify();
+    }
+
+    pub fn stage_delete_row(&mut self, uri: &str, row: &PropertyRow, cx: &mut Context<Self>) {
+        if let Some(n) = self.nodes.get_mut(uri) {
+            n.staged_changes.insert(
+                row.id.clone(),
+                StagedChange {
+                    op: StagedOp::Delete,
+                    parent_iri: row.parent_iri.clone(),
+                    predicate_iri: row.predicate_iri.clone(),
+                    label: row.label.clone(),
+                    datatype_iri: row.datatype_iri.clone(),
+                    old_value: row.value.clone(),
+                    new_value: String::new(),
+                    embedded_class: None,
+                },
+            );
+        }
+        if self
+            .card_editor
+            .editing_row
+            .as_ref()
+            .map(|(u, r)| u == uri && r == &row.id)
+            .unwrap_or(false)
+        {
+            self.card_editor.editing_row = None;
+        }
+        cx.notify();
+    }
+
+    pub fn undo_staged_change(&mut self, uri: &str, key: &str, cx: &mut Context<Self>) {
+        if let Some(n) = self.nodes.get_mut(uri) {
+            n.staged_changes.remove(key);
+        }
         cx.notify();
     }
 
@@ -430,6 +796,8 @@ impl NeonePlayApp {
     pub fn toggle_live_watch(&mut self, cx: &mut Context<Self>) {
         self.hub.live_watch_enabled = !self.hub.live_watch_enabled;
         self.watch_anim_seq = self.watch_anim_seq.wrapping_add(1);
+        self.live_watch_gen = self.live_watch_gen.wrapping_add(1);
+        let my_gen = self.live_watch_gen;
         if self.hub.live_watch_enabled {
             self.show_toast("Live Watch enabled — polling open objects for changes", false, cx);
             cx.spawn(async move |this, cx| {
@@ -439,7 +807,7 @@ impl NeonePlayApp {
                         .await;
                     let keep_going = this
                         .update(cx, |app, cx| {
-                            if !app.hub.live_watch_enabled {
+                            if !app.hub.live_watch_enabled || app.live_watch_gen != my_gen {
                                 return false;
                             }
                             let uris: Vec<String> = app.nodes.keys().cloned().collect();
@@ -636,6 +1004,19 @@ impl NeonePlayApp {
         self.nodes.remove(uri);
         self.edges.retain(|e| e.source != uri && e.target != uri);
         self.hub.selected_nodes.remove(uri);
+        self.measured_card_heights.borrow_mut().remove(uri);
+        if self.card_editor.adding_on_card.as_deref() == Some(uri) {
+            self.card_editor.adding_on_card = None;
+        }
+        if self
+            .card_editor
+            .editing_row
+            .as_ref()
+            .map(|(u, _)| u.as_str())
+            == Some(uri)
+        {
+            self.card_editor.editing_row = None;
+        }
         self.persist_config();
         cx.notify();
     }
@@ -690,6 +1071,18 @@ impl NeonePlayApp {
                     if let Some(n) = app.nodes.get_mut(&uri) {
                         n.in_edit = false;
                         n.staged_changes.clear();
+                    }
+                    if app.card_editor.adding_on_card.as_deref() == Some(uri.as_str()) {
+                        app.card_editor.adding_on_card = None;
+                    }
+                    if app
+                        .card_editor
+                        .editing_row
+                        .as_ref()
+                        .map(|(u, _)| u.as_str())
+                        == Some(uri.as_str())
+                    {
+                        app.card_editor.editing_row = None;
                     }
                     app.show_toast(
                         if auto_accept {
@@ -1225,6 +1618,7 @@ impl NeonePlayApp {
 
     pub fn load_canvas_document(&mut self, doc: CanvasDocument, cx: &mut Context<Self>) {
         self.nodes.clear();
+        self.measured_card_heights.borrow_mut().clear();
         self.edges = doc.edges;
         self.viewport = doc.viewport;
         for node in doc.nodes {
@@ -1233,8 +1627,11 @@ impl NeonePlayApp {
             } else {
                 node.data.uri
             };
-            self.nodes
-                .insert(uri.clone(), LoNodeState::new(uri.clone(), node.position));
+            let z = self.next_z_index;
+            self.next_z_index = self.next_z_index.wrapping_add(1);
+            let mut state = LoNodeState::new(uri.clone(), node.position);
+            state.z_index = z;
+            self.nodes.insert(uri.clone(), state);
             self.fetch_lo(uri, None, cx);
         }
         cx.notify();
@@ -1259,7 +1656,7 @@ impl Render for NeonePlayApp {
             .when(self.active_menu.is_some() || self.closing_menu.is_some(), |el| {
                 el.child(self.render_unified_menu(window, cx))
             })
-            // Toast notification banner (200ms smooth slide & fade)
+            // Toast notification banner (bottom-center so it never collides with Zoom Controls or MiniMap)
             .when_some(self.toast.clone(), |el, toast| {
                 let toast_anim_id =
                     gpui::ElementId::Name(format!("toast-{}", toast.id).into());
@@ -1267,45 +1664,76 @@ impl Render for NeonePlayApp {
                     div()
                         .absolute()
                         .bottom_4()
-                        .right_4()
-                        .max_w(px(420.0))
-                        .px_4()
-                        .py_2p5()
-                        .rounded_xl()
-                        .shadow_lg()
-                        .bg(if toast.is_error {
-                            theme.danger
-                        } else {
-                            theme.accent
-                        })
-                        .text_color(rgb(0xffffff))
-                        .text_sm()
+                        .left_0()
+                        .right_0()
                         .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(div().flex_1().child(toast.text))
+                        .justify_center()
                         .child(
                             div()
-                                .id("dismiss-toast")
-                                .cursor_pointer()
-                                .px_1p5()
-                                .rounded_full()
-                                .hover(|s| {
-                                    s.bg(if toast.is_error {
-                                        theme.danger_soft
-                                    } else {
-                                        theme.accent_hover
-                                    })
+                                .max_w(px(460.0))
+                                .px_4()
+                                .py_2p5()
+                                .rounded_xl()
+                                .shadow_lg()
+                                .bg(if toast.is_error {
+                                    theme.danger
+                                } else {
+                                    theme.card_bg
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toast = None;
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        )
-                        .with_animation(toast_anim_id, transition_200ms(), |el, t| {
-                            el.opacity(t).mb(px((1.0 - t) * -8.0))
-                        }),
+                                .border_1()
+                                .border_color(if toast.is_error {
+                                    theme.danger
+                                } else {
+                                    theme.card_border
+                                })
+                                .text_color(if toast.is_error {
+                                    rgb(0xffffff)
+                                } else {
+                                    theme.text_primary
+                                })
+                                .text_sm()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .size(px(8.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(if toast.is_error {
+                                            rgb(0xffffff)
+                                        } else {
+                                            theme.accent
+                                        }),
+                                )
+                                .child(div().flex_1().min_w_0().child(toast.text))
+                                .child(
+                                    div()
+                                        .id("dismiss-toast")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .rounded_md()
+                                        .hover(|s| {
+                                            s.bg(if toast.is_error {
+                                                theme.danger_soft
+                                            } else {
+                                                theme.pill_bg
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toast = None;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                )
+                                .with_animation(toast_anim_id, transition_200ms(), |el, t| {
+                                    el.opacity(t).mb(px((1.0 - t) * -8.0))
+                                }),
+                        ),
                 )
             })
     }

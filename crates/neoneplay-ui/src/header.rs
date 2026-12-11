@@ -1,15 +1,16 @@
 use gpui::{
-    AnimationExt, Context, InteractiveElement, ParentElement, Styled, Window, div, prelude::*, px,
-    rgb,
+    AnimationExt, Context, InteractiveElement, MouseButton, ParentElement, Styled, Window, div,
+    prelude::*, px, rgb,
 };
 use neoneplay_core::{CanvasPoint, jsonld::is_valid_http_url};
 
 use crate::NeonePlayApp;
 use crate::state::MenuTab;
-use crate::theme::{lerp_rgba, transition_200ms};
+use crate::theme::{lerp_rgba, transition_smooth_240ms};
 
 impl NeonePlayApp {
-    /// 1-to-1 top Header bar matching `src/components/Header/Header.js` + `Searchbar.js`.
+    /// Top floating Header bar with brand pill, URI search/add bar, smooth Live Watch switch,
+    /// and cleanly ranked action buttons (Refactoring UI Law 8: single primary `+` CTA).
     pub fn render_header(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let search_text = self.search_input.read(cx).text().to_string();
@@ -28,22 +29,28 @@ impl NeonePlayApp {
             .bg(theme.header_bg)
             .border_b_1()
             .border_color(theme.card_border)
-            .px_3()
+            .px_4()
             .py_2()
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             // Left pill Logo badge
             .child(
                 div()
-                    .h(px(52.0))
-                    .px_4()
+                    .h(px(48.0))
+                    .px_3p5()
                     .bg(theme.pill_bg)
+                    .border_1()
+                    .border_color(theme.card_border)
                     .rounded_full()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_2p5()
+                    .flex_shrink_0()
                     .child(
                         div()
                             .size(px(28.0))
@@ -54,7 +61,7 @@ impl NeonePlayApp {
                             .justify_center()
                             .text_color(rgb(0xffffff))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_sm()
+                            .text_xs()
                             .child("1R"),
                     )
                     .child(
@@ -63,7 +70,7 @@ impl NeonePlayApp {
                             .flex_col()
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_sm()
                                     .text_color(theme.text_primary)
                                     .child("NE:ONE Play"),
@@ -88,41 +95,42 @@ impl NeonePlayApp {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .max_w(px(640.0))
-                    .h(px(48.0))
+                    .h(px(44.0))
                     .px_3()
                     .rounded_full()
                     .bg(theme.input_bg)
                     .border_1()
                     .border_color(if self.add_node_mode {
-                        theme.accent_hover
+                        theme.accent
                     } else {
                         theme.card_border
                     })
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(self.search_input.clone()))
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
                     .when(is_uri, |el| {
                         let uri = search_text.trim().to_string();
                         el.child(
                             div()
                                 .id("search-add-btn")
                                 .cursor_pointer()
-                                .px_4()
-                                .py_1p5()
+                                .flex_shrink_0()
+                                .px_3p5()
+                                .py_1()
                                 .rounded_full()
                                 .bg(theme.accent)
                                 .hover(|s| s.bg(theme.accent_hover))
                                 .text_color(rgb(0xffffff))
-                                .text_sm()
+                                .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    // Place immediately if shift held, or enter click-to-place mode
                                     let pos = CanvasPoint {
                                         x: (200.0 - this.viewport.x) / this.viewport.zoom
                                             + (this.nodes.len() as f32) * 32.0,
-                                        y: (160.0 - this.viewport.y) / this.viewport.zoom
+                                        y: (140.0 - this.viewport.y) / this.viewport.zoom
                                             + (this.nodes.len() as f32) * 24.0,
                                     };
                                     this.add_and_fetch_lo(uri.clone(), pos, cx);
@@ -137,38 +145,53 @@ impl NeonePlayApp {
                             div()
                                 .id("search-place-btn")
                                 .cursor_pointer()
+                                .flex_shrink_0()
                                 .px_2p5()
-                                .py_1p5()
+                                .py_1()
                                 .rounded_full()
                                 .bg(if self.add_node_mode {
-                                    theme.accent_hover
+                                    theme.accent_soft
                                 } else {
                                     theme.pill_bg
                                 })
+                                .border_1()
+                                .border_color(if self.add_node_mode {
+                                    theme.accent_border
+                                } else {
+                                    theme.card_border
+                                })
                                 .text_color(if self.add_node_mode {
-                                    rgb(0xffffff)
+                                    theme.accent_text
                                 } else {
                                     theme.text_secondary
                                 })
                                 .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.add_node_mode = !this.add_node_mode;
                                     cx.notify();
                                 }))
-                                .child(if self.add_node_mode { "Click canvas..." } else { "Place" }),
+                                .child(if self.add_node_mode {
+                                    "Click canvas..."
+                                } else {
+                                    "Place"
+                                }),
                         )
                     }),
             )
-            // Right pill Icon Tray (1-to-1 circular violet buttons)
+            // Right pill Action Tray
             .child(
                 div()
-                    .h(px(52.0))
-                    .px_3()
+                    .h(px(48.0))
+                    .px_2p5()
                     .bg(theme.pill_bg)
+                    .border_1()
+                    .border_color(theme.card_border)
                     .rounded_full()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .flex_shrink_0()
                     // Bulk Events shortcut when >1 card selected
                     .when(selected_count > 1, |el| {
                         el.child(
@@ -178,8 +201,11 @@ impl NeonePlayApp {
                                 .px_3()
                                 .py_1p5()
                                 .rounded_full()
-                                .bg(theme.accent_hover)
-                                .text_color(rgb(0xffffff))
+                                .bg(theme.accent_soft)
+                                .border_1()
+                                .border_color(theme.accent_border)
+                                .hover(|s| s.bg(theme.accent).text_color(rgb(0xffffff)))
+                                .text_color(theme.accent_text)
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -188,11 +214,20 @@ impl NeonePlayApp {
                                 .child(format!("Bulk Event ({selected_count})")),
                         )
                     })
-                    // Live Watch Toggle (smooth 200ms color + border + text transition)
+                    // Fixed-width Live Watch Toggle with synchronized 240ms ease-in-out
+                    // thumb slide + track fill + pill surface + border + label color morph.
                     .child({
                         let watch_seq = self.watch_anim_seq;
-                        let from_bg = if live_watch { theme.card_bg } else { theme.success };
-                        let to_bg = if live_watch { theme.success } else { theme.card_bg };
+                        let from_bg = if live_watch {
+                            theme.card_bg
+                        } else {
+                            theme.success_soft
+                        };
+                        let to_bg = if live_watch {
+                            theme.success_soft
+                        } else {
+                            theme.card_bg
+                        };
                         let from_border = if live_watch {
                             theme.card_border
                         } else {
@@ -203,33 +238,93 @@ impl NeonePlayApp {
                         } else {
                             theme.card_border
                         };
-                        let from_text = if live_watch {
-                            theme.text_secondary
+                        let from_track = if live_watch {
+                            theme.input_border
                         } else {
-                            rgb(0xffffff)
+                            theme.success
+                        };
+                        let to_track = if live_watch {
+                            theme.success
+                        } else {
+                            theme.input_border
+                        };
+                        let from_text = if live_watch {
+                            theme.text_muted
+                        } else {
+                            theme.success_text
                         };
                         let to_text = if live_watch {
-                            rgb(0xffffff)
+                            theme.success_text
                         } else {
-                            theme.text_secondary
+                            theme.text_muted
                         };
+                        let from_thumb_x = if live_watch { 2.0_f32 } else { 14.0_f32 };
+                        let to_thumb_x = if live_watch { 14.0_f32 } else { 2.0_f32 };
 
                         div()
                             .id("btn-live-watch")
                             .cursor_pointer()
-                            .px_3()
-                            .py_1p5()
+                            .w(px(86.0))
+                            .h(px(32.0))
+                            .px_2p5()
                             .rounded_full()
                             .border_1()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_live_watch(cx);
                             }))
-                            .child(if live_watch { "● Live" } else { "○ Watch" })
+                            .child(
+                                // Mini toggle track + sliding thumb
+                                div()
+                                    .relative()
+                                    .w(px(26.0))
+                                    .h(px(14.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(2.0))
+                                            .size(px(10.0))
+                                            .rounded_full()
+                                            .bg(rgb(0xffffff))
+                                            .shadow_xs()
+                                            .with_animation(
+                                                gpui::ElementId::Name(
+                                                    format!("watch-thumb-{watch_seq}").into(),
+                                                ),
+                                                transition_smooth_240ms(),
+                                                move |thumb, t| {
+                                                    let p = if watch_seq == 0 { 1.0 } else { t };
+                                                    let x = from_thumb_x
+                                                        + (to_thumb_x - from_thumb_x) * p;
+                                                    thumb.left(px(x))
+                                                },
+                                            ),
+                                    )
+                                    .with_animation(
+                                        gpui::ElementId::Name(
+                                            format!("watch-track-{watch_seq}").into(),
+                                        ),
+                                        transition_smooth_240ms(),
+                                        move |track, t| {
+                                            let p = if watch_seq == 0 { 1.0 } else { t };
+                                            track.bg(lerp_rgba(from_track, to_track, p))
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Live"),
+                            )
                             .with_animation(
-                                gpui::ElementId::Name(format!("watch-anim-{watch_seq}").into()),
-                                transition_200ms(),
+                                gpui::ElementId::Name(format!("watch-pill-{watch_seq}").into()),
+                                transition_smooth_240ms(),
                                 move |el, t| {
                                     let p = if watch_seq == 0 { 1.0 } else { t };
                                     el.bg(lerp_rgba(from_bg, to_bg, p))
@@ -238,39 +333,47 @@ impl NeonePlayApp {
                                 },
                             )
                     })
-                    // Create Logistics Object (+)
-                    .child(self.header_circle_button(
+                    // Primary action: Create Logistics Object (+)
+                    .child(self.header_icon_button(
                         "btn-add-lo",
                         "+",
+                        true,
                         self.active_menu == Some(MenuTab::Create),
+                        false,
                         cx.listener(|this, _, _, cx| {
                             this.open_menu(MenuTab::Create, cx);
                         }),
                     ))
-                    // History & Live Changes (H)
-                    .child(self.header_circle_button(
+                    // History & Live Changes (H + subtle notification dot when entries exist)
+                    .child(self.header_icon_button(
                         "btn-history",
-                        if history_count > 0 { "H*" } else { "H" },
+                        "H",
+                        false,
                         self.active_menu == Some(MenuTab::History),
+                        history_count > 0,
                         cx.listener(|this, _, _, cx| {
                             this.open_menu(MenuTab::History, cx);
                         }),
                     ))
                     // Unified Menu / Settings (Gear)
-                    .child(self.header_circle_button(
+                    .child(self.header_icon_button(
                         "btn-server-mgr",
                         "⚙",
+                        false,
                         self.active_menu.is_some()
                             && self.active_menu != Some(MenuTab::Create)
                             && self.active_menu != Some(MenuTab::History),
+                        false,
                         cx.listener(|this, _, _, cx| {
                             this.open_menu(MenuTab::Servers, cx);
                         }),
                     ))
                     // Dark / Light Mode Switch
-                    .child(self.header_circle_button(
+                    .child(self.header_icon_button(
                         "btn-theme",
                         if self.config.dark_mode { "☀" } else { "☾" },
+                        false,
+                        false,
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_theme(cx);
@@ -279,32 +382,73 @@ impl NeonePlayApp {
             )
     }
 
-    fn header_circle_button(
+    fn header_icon_button(
         &self,
         id: &'static str,
         label: &'static str,
+        primary: bool,
         active: bool,
+        has_dot: bool,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
         let theme = self.theme();
+        let (bg, hover_bg, border, text) = if primary {
+            (
+                if active {
+                    theme.accent_hover
+                } else {
+                    theme.accent
+                },
+                theme.accent_hover,
+                theme.accent,
+                rgb(0xffffff),
+            )
+        } else if active {
+            (
+                theme.accent_soft,
+                theme.accent_soft,
+                theme.accent_border,
+                theme.accent_text,
+            )
+        } else {
+            (
+                theme.card_bg,
+                theme.card_border,
+                theme.card_border,
+                theme.text_primary,
+            )
+        };
+
         div()
             .id(id)
+            .relative()
             .cursor_pointer()
-            .size(px(36.0))
+            .size(px(34.0))
             .rounded_full()
-            .bg(if active {
-                theme.accent_hover
-            } else {
-                theme.accent
-            })
-            .hover(|s| s.bg(theme.accent_hover))
-            .text_color(rgb(0xffffff))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .hover(move |s| s.bg(hover_bg))
+            .text_color(text)
             .text_sm()
-            .font_weight(gpui::FontWeight::BOLD)
+            .font_weight(gpui::FontWeight::SEMIBOLD)
             .flex()
             .items_center()
             .justify_center()
             .on_click(on_click)
             .child(label)
+            .when(has_dot, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(2.0))
+                        .size(px(7.0))
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .border_1()
+                        .border_color(theme.card_bg),
+                )
+            })
     }
 }
