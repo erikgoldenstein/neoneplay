@@ -977,6 +977,22 @@ pub fn resolve_slash_command(raw: &str) -> Option<SlashCommand> {
     None
 }
 
+/// Tab-complete a `/command` input:
+/// - If already an exact slash command, cycles to the next registered command.
+/// - Otherwise completes to the first matching command.
+/// - Returns `None` for non-command inputs so regular Tab navigation is unaffected.
+pub fn tab_complete_slash_command(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let q = trimmed.to_lowercase();
+    if let Some(idx) = SLASH_COMMANDS.iter().position(|def| def.name == q) {
+        return Some(SLASH_COMMANDS[(idx + 1) % SLASH_COMMANDS.len()].name);
+    }
+    matching_slash_commands(&q).first().map(|def| def.name)
+}
+
 fn segments_properly_intersect(
     a: (f32, f32),
     b: (f32, f32),
@@ -1478,6 +1494,71 @@ pub struct SearchMatch {
     pub snippet: String,
     /// Lower rank sorts higher within the same depth bucket.
     pub rank: u8,
+    /// Matched property row ID (or staged-add key), or `None` when the match is on the card header.
+    pub matched_row_id: Option<String>,
+}
+
+/// Structured result of matching a query against a single object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullTextHit {
+    pub rank: u8,
+    pub snippet: String,
+    pub matched_row_id: Option<String>,
+}
+
+/// Active 2-second soft background pulse on a search-matched card line (or header when `row_id` is `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchLineHighlight {
+    pub uri: String,
+    pub row_id: Option<String>,
+    pub seq: u64,
+}
+
+/// Deferred search focus waiting for a newly spawned linked object to finish loading.
+#[derive(Debug, Clone)]
+pub struct PendingSearchFocus {
+    pub uri: String,
+    pub query: String,
+    pub matched_row_id: Option<String>,
+}
+
+/// Smooth 2-second very soft pulse curve in `[0.0, 1.0]` for normalized animation progress `t ∈ [0.0, 1.0]`.
+/// Smoothly fades in from 0, breathes softly twice, and settles cleanly back to 0 at `t = 1.0`.
+pub fn search_pulse_intensity(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        return 0.0;
+    }
+    let edge_in = (t / 0.10).min(1.0);
+    let edge_in_smooth = edge_in * edge_in * (3.0 - 2.0 * edge_in);
+    let edge_out = ((1.0 - t) / 0.28).min(1.0);
+    let edge_out_smooth = edge_out * edge_out * (3.0 - 2.0 * edge_out);
+    let wave = 0.35 + 0.65 * (0.5 - 0.5 * (t * std::f32::consts::PI * 4.0).cos());
+    (edge_in_smooth * edge_out_smooth * wave).clamp(0.0, 1.0)
+}
+
+/// Compute a centered, comfortably zoomed viewport framing a focused card cleanly below the header.
+pub fn compute_focus_viewport(
+    pos: CanvasPoint,
+    card_w: f32,
+    card_h: f32,
+    vw: f32,
+    vh: f32,
+) -> CanvasViewport {
+    let vw = vw.max(320.0);
+    let vh = vh.max(240.0);
+    let avail_w = (vw - 120.0).max(240.0);
+    let avail_h = (vh - HEADER_HEIGHT - 96.0).max(200.0);
+    let fit_w = (avail_w * 0.65) / card_w.max(120.0);
+    let fit_h = avail_h / card_h.max(180.0);
+    let target_zoom = fit_w.min(fit_h).clamp(0.85, 1.15);
+    let cx_world = pos.x + card_w * 0.5;
+    let cy_world = pos.y + card_h * 0.5;
+    sanitize_viewport(CanvasViewport {
+        x: vw * 0.5 - cx_world * target_zoom,
+        y: HEADER_HEIGHT + (vh - HEADER_HEIGHT) * 0.5 - cy_world * target_zoom,
+        zoom: target_zoom,
+    })
 }
 
 fn truncate_snippet(s: &str, max_chars: usize) -> String {
@@ -1500,7 +1581,7 @@ fn match_full_text_core(
     rows: &[PropertyRow],
     staged: Option<&HashMap<String, StagedChange>>,
     raw_body_lower: &str,
-) -> Option<(u8, String)> {
+) -> Option<FullTextHit> {
     let q_lower = query.trim().to_lowercase();
     if q_lower.is_empty() {
         return None;
@@ -1513,8 +1594,13 @@ fn match_full_text_core(
     let mut matched_tokens = vec![false; tokens.len()];
     let mut best_rank: Option<u8> = None;
     let mut best_snippet = String::new();
+    let mut best_row_id: Option<String> = None;
+    let mut best_row_hits: usize = 0;
 
-    let mut consider = |rank: u8, haystack_lower: &str, snippet_fn: &dyn Fn() -> String| {
+    let mut consider = |rank: u8,
+                        haystack_lower: &str,
+                        row_id: Option<&str>,
+                        snippet_fn: &dyn Fn() -> String| {
         let mut hit_count = 0usize;
         for (i, tok) in tokens.iter().enumerate() {
             if haystack_lower.contains(tok) {
@@ -1523,6 +1609,12 @@ fn match_full_text_core(
             }
         }
         if hit_count > 0 {
+            if let Some(rid) = row_id {
+                if hit_count > best_row_hits {
+                    best_row_hits = hit_count;
+                    best_row_id = Some(rid.to_string());
+                }
+            }
             // Boost fields that contain ALL query tokens at once
             let effective_rank = if hit_count == tokens.len() {
                 rank
@@ -1537,13 +1629,13 @@ fn match_full_text_core(
     };
 
     let type_lower = type_short.to_lowercase();
-    consider(0, &type_lower, &|| format!("Type: {type_short}"));
+    consider(0, &type_lower, None, &|| format!("Type: {type_short}"));
 
     let id_lower = short_id.to_lowercase();
-    consider(1, &id_lower, &|| format!("ID: {short_id}"));
+    consider(1, &id_lower, None, &|| format!("ID: {short_id}"));
 
     let org_lower = org_name.to_lowercase();
-    consider(2, &org_lower, &|| format!("Server: {org_name}"));
+    consider(2, &org_lower, None, &|| format!("Server: {org_name}"));
 
     for row in rows {
         let disp = format_display_value(row);
@@ -1552,15 +1644,15 @@ fn match_full_text_core(
             row.label, disp, row.value, row.predicate_iri, row.description
         )
         .to_lowercase();
-        consider(3, &combined, &|| {
+        consider(3, &combined, Some(row.id.as_str()), &|| {
             truncate_snippet(&format!("{}: {}", row.label, disp), 72)
         });
     }
 
     if let Some(changes) = staged {
-        for ch in changes.values() {
+        for (key, ch) in changes {
             let combined = format!("{} {} {}", ch.label, ch.new_value, ch.old_value).to_lowercase();
-            consider(3, &combined, &|| {
+            consider(3, &combined, Some(key.as_str()), &|| {
                 let shown = if ch.new_value.is_empty() {
                     &ch.old_value
                 } else {
@@ -1572,10 +1664,10 @@ fn match_full_text_core(
     }
 
     let uri_lower = uri.to_lowercase();
-    consider(4, &uri_lower, &|| truncate_snippet(uri, 72));
+    consider(4, &uri_lower, None, &|| truncate_snippet(uri, 72));
 
     if !raw_body_lower.is_empty() {
-        consider(5, raw_body_lower, &|| {
+        consider(5, raw_body_lower, None, &|| {
             // Extract a brief window around the first matched token in the JSON-LD body
             if let Some(pos) = raw_body_lower.find(tokens[0]) {
                 let start = raw_body_lower[..pos]
@@ -1597,7 +1689,11 @@ fn match_full_text_core(
     }
 
     if matched_tokens.iter().all(|&m| m) {
-        Some((best_rank.unwrap_or(5), best_snippet))
+        Some(FullTextHit {
+            rank: best_rank.unwrap_or(5),
+            snippet: best_snippet,
+            matched_row_id: best_row_id,
+        })
     } else {
         None
     }
@@ -1608,7 +1704,7 @@ pub fn match_loaded_node_full_text(
     node: &LoNodeState,
     org_name: &str,
     query: &str,
-) -> Option<(u8, String)> {
+) -> Option<FullTextHit> {
     match_full_text_core(
         query,
         &node.uri,
@@ -1626,7 +1722,7 @@ pub fn match_linked_object_full_text(
     obj: &LinkedSearchObject,
     org_name: &str,
     query: &str,
-) -> Option<(u8, String)> {
+) -> Option<FullTextHit> {
     match_full_text_core(
         query,
         &obj.uri,
@@ -1670,6 +1766,17 @@ pub struct ToastMessage {
     pub hovered: bool,
     #[serde(skip)]
     pub timer_seq: u64,
+    #[serde(skip)]
+    pub dismissing: bool,
+}
+
+/// Persistent notification record stored indefinitely in the side Notification Center.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationEntry {
+    pub id: Uuid,
+    pub text: String,
+    pub is_error: bool,
+    pub timestamp: String,
 }
 
 pub const MIN_NOTIFICATION_TIMEOUT_SECS: u64 = 1;
@@ -2076,11 +2183,58 @@ mod tests {
         node.raw_body_lower_cached = r#"{"specialhandling":"eli-battery"}"#.into();
 
         // Matches property value, property label, multi-word across fields, server org, and raw JSON-LD
-        let (_, snip_val) = match_loaded_node_full_text(&node, "Airline NE:ONE", "vaccine").unwrap();
-        assert!(snip_val.contains("goodsDescription"));
-        assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "goodsDescription").is_some());
-        assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "airline pharma").is_some());
+        let hit_val = match_loaded_node_full_text(&node, "Airline NE:ONE", "vaccine").unwrap();
+        assert!(hit_val.snippet.contains("goodsDescription"));
+        assert_eq!(hit_val.matched_row_id.as_deref(), Some("r1"));
+        assert_eq!(
+            match_loaded_node_full_text(&node, "Airline NE:ONE", "goodsDescription")
+                .unwrap()
+                .matched_row_id
+                .as_deref(),
+            Some("r1")
+        );
+        assert_eq!(
+            match_loaded_node_full_text(&node, "Airline NE:ONE", "airline pharma")
+                .unwrap()
+                .matched_row_id
+                .as_deref(),
+            Some("r1")
+        );
         assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "eli-battery").is_some());
+        assert_eq!(
+            match_loaded_node_full_text(&node, "Airline NE:ONE", "Shipment")
+                .unwrap()
+                .matched_row_id,
+            None
+        );
         assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "nonexistent").is_none());
+
+        // Slash command Tab completion & cycling
+        assert_eq!(tab_complete_slash_command("/"), Some("/expand-full"));
+        assert_eq!(tab_complete_slash_command("/exp"), Some("/expand-full"));
+        assert_eq!(tab_complete_slash_command("/lay"), Some("/layout"));
+        assert_eq!(tab_complete_slash_command("/expand-full"), Some("/layout"));
+        assert_eq!(tab_complete_slash_command("/fit"), Some("/expand-full"));
+        assert_eq!(tab_complete_slash_command("shipment"), None);
+
+        // Soft 2s search pulse curve starts at 0, peaks softly, and settles to 0
+        assert_eq!(search_pulse_intensity(0.0), 0.0);
+        assert!(search_pulse_intensity(0.25) > 0.7);
+        assert!(search_pulse_intensity(0.75) > 0.5);
+        assert_eq!(search_pulse_intensity(1.0), 0.0);
+
+        // Focus viewport centers and zooms comfortably onto the target card
+        let vp = compute_focus_viewport(
+            CanvasPoint { x: 400.0, y: 200.0 },
+            CARD_WIDTH,
+            320.0,
+            1280.0,
+            800.0,
+        );
+        assert!(vp.zoom >= 0.85 && vp.zoom <= 1.15);
+        let screen_cx = (400.0 + CARD_WIDTH * 0.5) * vp.zoom + vp.x;
+        let screen_cy = (200.0 + 160.0) * vp.zoom + vp.y;
+        assert!((screen_cx - 640.0).abs() < 1.0);
+        assert!((screen_cy - (HEADER_HEIGHT + (800.0 - HEADER_HEIGHT) * 0.5)).abs() < 1.0);
     }
 }

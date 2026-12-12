@@ -2006,20 +2006,57 @@ impl NeonePlayApp {
             )
             .child(
                 card(theme)
-                    .child(section_header(
-                        theme,
-                        "Appearance",
-                        "Switch between light and dark interface themes.",
-                    ))
-                    .child(switch_row(
-                        "ui-dark-mode",
-                        "Dark Mode",
-                        self.config.dark_mode,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_theme(cx);
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(section_header(
+                                theme,
+                                "Appearance",
+                                "Follow your OS / browser theme automatically, or pin Light or Dark mode.",
+                            ))
+                            .child(badge(
+                                match self.config.theme_mode {
+                                    neoneplay_storage::ThemeMode::System => {
+                                        if self.system_dark_mode {
+                                            "System · Dark".to_string()
+                                        } else {
+                                            "System · Light".to_string()
+                                        }
+                                    }
+                                    neoneplay_storage::ThemeMode::Light => "Light".to_string(),
+                                    neoneplay_storage::ThemeMode::Dark => "Dark".to_string(),
+                                },
+                                BadgeVariant::Accent,
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .children([
+                                (neoneplay_storage::ThemeMode::System, "System (Default)"),
+                                (neoneplay_storage::ThemeMode::Light, "Light"),
+                                (neoneplay_storage::ThemeMode::Dark, "Dark"),
+                            ]
+                            .into_iter()
+                            .map(|(mode, label)| {
+                                let active = self.config.theme_mode == mode;
+                                button(
+                                    gpui::ElementId::Name(format!("theme-mode-{mode:?}").into()),
+                                    label,
+                                    ButtonVariant::Chip { active },
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_theme_mode(mode, cx);
+                                    }),
+                                )
+                            })),
+                    ),
             )
     }
 }

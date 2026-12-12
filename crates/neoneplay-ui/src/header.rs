@@ -330,6 +330,18 @@ impl NeonePlayApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("Slash Commands")
+                                        .child("Tab to complete · Enter to run"),
+                                )
                                 .children(cmd_matches.into_iter().map(|def| {
                                     let cmd_name = def.name;
                                     div()
@@ -434,19 +446,33 @@ impl NeonePlayApp {
                                             )
                                             .child(
                                                 div()
-                                                    .id("search-results-hide-btn")
-                                                    .cursor_pointer()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_md()
-                                                    .hover(|s| s.bg(theme.pill_bg))
-                                                    .text_xs()
-                                                    .text_color(theme.text_muted)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.search_results_dismissed = true;
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Hide"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .when(!search_matches.is_empty(), |h| {
+                                                        h.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.text_muted)
+                                                                .child("Enter ↵ to open first"),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("search-results-hide-btn")
+                                                            .cursor_pointer()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_md()
+                                                            .hover(|s| s.bg(theme.pill_bg))
+                                                            .text_xs()
+                                                            .text_color(theme.text_muted)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.search_results_dismissed = true;
+                                                                cx.notify();
+                                                            }))
+                                                            .child("Hide"),
+                                                    ),
                                             ),
                                     )
                                     // Scrollable results body
@@ -523,6 +549,8 @@ impl NeonePlayApp {
                                             .children(search_matches.into_iter().take(25).map(
                                                 |m| {
                                                     let target_uri = m.uri.clone();
+                                                    let matched_row_id = m.matched_row_id.clone();
+                                                    let search_query = trimmed_search.to_string();
                                                     let is_linked = m.depth > 0;
                                                     div()
                                                         .id(gpui::ElementId::Name(
@@ -540,6 +568,8 @@ impl NeonePlayApp {
                                                             move |this, _, window, cx| {
                                                                 this.focus_or_spawn_search_result(
                                                                     target_uri.clone(),
+                                                                    matched_row_id.clone(),
+                                                                    search_query.clone(),
                                                                     window,
                                                                     cx,
                                                                 );
@@ -809,6 +839,17 @@ impl NeonePlayApp {
                             this.open_menu(MenuTab::History, cx);
                         }),
                     ))
+                    // Side Notification Center (Bell + unread dot when notifications exist)
+                    .child(self.header_icon_button(
+                        "btn-notifications",
+                        Icon::Bell,
+                        false,
+                        self.notification_center_open,
+                        self.unread_notifications > 0,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_notification_center(cx);
+                        }),
+                    ))
                     // Unified Menu / Settings (Gear)
                     .child(self.header_icon_button(
                         "btn-server-mgr",
@@ -825,7 +866,7 @@ impl NeonePlayApp {
                     // Dark / Light Mode Switch
                     .child(self.header_icon_button(
                         "btn-theme",
-                        if self.config.dark_mode {
+                        if self.is_dark_mode() {
                             Icon::Sun
                         } else {
                             Icon::Moon

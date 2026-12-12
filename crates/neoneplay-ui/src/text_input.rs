@@ -19,6 +19,8 @@ pub fn set_input_dark_mode(dark: bool) {
 }
 
 type InputCallback = Box<dyn Fn(&str, &mut Window, &mut Context<SimpleTextInput>) + 'static>;
+type TabCompleteCallback =
+    Box<dyn Fn(&str, &mut Window, &mut Context<SimpleTextInput>) -> Option<String> + 'static>;
 
 /// Full-featured cross-platform (native + WASM) single-line GPUI text input:
 /// - Click to position caret, drag to select, Shift+click to extend, double-click word, triple-click all
@@ -33,6 +35,7 @@ pub struct SimpleTextInput {
     pub focus_handle: FocusHandle,
     pub on_submit: Option<InputCallback>,
     pub on_change: Option<InputCallback>,
+    pub on_tab: Option<TabCompleteCallback>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -56,6 +59,7 @@ impl SimpleTextInput {
             focus_handle: cx.focus_handle(),
             on_submit: None,
             on_change: None,
+            on_tab: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -491,8 +495,27 @@ impl SimpleTextInput {
                     cx.stop_propagation();
                 }
             }
-            "escape" | "tab" => {
-                // Allow parent containers / forms to handle Escape or Tab navigation
+            "tab" => {
+                if !mods.control && !mods.platform && !mods.alt {
+                    let val = self.value.clone();
+                    if let Some(cb) = self.on_tab.take() {
+                        let completed = cb(&val, window, cx);
+                        self.on_tab = Some(cb);
+                        if let Some(next_val) = completed {
+                            self.value = next_val;
+                            let len = self.value.len();
+                            self.selected_range = len..len;
+                            self.selection_reversed = false;
+                            self.marked_range = None;
+                            self.emit_change(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            "escape" => {
+                // Allow parent containers / forms to handle Escape
             }
             _ => {
                 if !mods.control && !mods.platform && !mods.alt {

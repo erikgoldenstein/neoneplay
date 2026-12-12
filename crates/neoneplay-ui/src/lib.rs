@@ -23,21 +23,22 @@ use neoneplay_core::{
     jsonld::{expand_iri, is_valid_http_url},
 };
 use neoneplay_ontology::{CustomOntologySource, OntologyRegistry, OntologyVersion, XSD_NS};
-use neoneplay_storage::AppConfig;
-use std::cell::RefCell;
+use neoneplay_storage::{AppConfig, ThemeMode};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use uuid::Uuid;
 
 use crate::state::{
     CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState, LinkedSearchObject,
-    LoNodeState, MenuTab, SearchMatch, SlashCommand, ToastMessage, WorkflowSubTab,
-    compute_optimal_layout, fit_viewport_to_nodes, match_linked_object_full_text,
-    match_loaded_node_full_text, parse_notification_timeout_secs, parse_search_linked_depth,
-    resolve_slash_command, sanitize_viewport, short_iri_name, short_uri_tail,
+    LoNodeState, MenuTab, NotificationEntry, PendingSearchFocus, SearchLineHighlight, SearchMatch,
+    SlashCommand, ToastMessage, WorkflowSubTab, compute_focus_viewport, compute_optimal_layout,
+    fit_viewport_to_nodes, match_linked_object_full_text, match_loaded_node_full_text,
+    parse_notification_timeout_secs, parse_search_linked_depth, resolve_slash_command,
+    sanitize_viewport, short_iri_name, short_uri_tail, tab_complete_slash_command,
 };
 use crate::text_input::SimpleTextInput;
-use crate::theme::{Theme, transition_200ms};
+use crate::theme::Theme;
 
 /// Form state for the Server Manager modal.
 pub struct ServerForm {
@@ -151,7 +152,11 @@ pub struct NeonePlayApp {
     pub live_watch_gen: u64,
     pub viewport_save_seq: u64,
     pub viewport_save_pending: bool,
+    pub viewport_anim_gen: u64,
+    pub last_viewport_size: Cell<(f32, f32)>,
     pub theme_anim_seq: u64,
+    /// Current resolved OS / browser dark-mode preference (used when `config.theme_mode == System`).
+    pub system_dark_mode: bool,
     pub history_mode: HistoryViewMode,
     pub workflow_tab: WorkflowSubTab,
     pub server_form: ServerForm,
@@ -159,18 +164,56 @@ pub struct NeonePlayApp {
     pub card_editor: CardEditorState,
     pub hub: HubState,
     pub toasts: Vec<ToastMessage>,
+    /// Indefinite log of all notifications shown in the right-side Notification Center.
+    pub notification_history: Vec<NotificationEntry>,
+    pub unread_notifications: usize,
+    pub notification_center_open: bool,
+    pub notification_center_closing: bool,
+    pub notification_center_anim_seq: u64,
     /// Linked Logistics Objects discovered via background BFS crawling (for deep full-text search).
     pub linked_search_cache: HashMap<String, LinkedSearchObject>,
     pub linked_search_in_flight: bool,
     pub linked_search_gen: u64,
     pub linked_search_crawled_depth: u32,
     pub search_results_dismissed: bool,
+    /// Active 2s soft background pulse on the matched line (or card header) after jumping from search.
+    pub search_line_highlight: Option<SearchLineHighlight>,
+    pub search_highlight_seq: u64,
+    /// Pending search focus for a linked object that is currently fetching.
+    pub pending_search_focus: Option<PendingSearchFocus>,
+}
+
+/// Detect whether the host OS or browser prefers dark mode.
+pub fn detect_system_dark_mode(window: Option<&Window>) -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        if let Some(matches) = web_sys::window()
+            .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
+            .map(|mql| mql.matches())
+        {
+            return matches;
+        }
+    }
+    window
+        .map(|w| {
+            matches!(
+                w.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            )
+        })
+        .unwrap_or(false)
 }
 
 impl NeonePlayApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let config = neoneplay_storage::load_config().unwrap_or_default();
-        text_input::set_input_dark_mode(config.dark_mode);
+        let system_dark_mode = detect_system_dark_mode(None);
+        let initial_dark = match config.theme_mode {
+            ThemeMode::System => system_dark_mode,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        };
+        text_input::set_input_dark_mode(initial_dark);
         let token_mgr = TokenManager::new(config.proxy_url.clone());
 
         for srv in &config.servers {
@@ -194,6 +237,9 @@ impl NeonePlayApp {
                 cx,
             )
             .borderless();
+            inp.on_tab = Some(Box::new(|val, _, _| {
+                tab_complete_slash_command(val).map(ToString::to_string)
+            }));
             inp.on_submit = Some(Box::new(move |val, window, cx| {
                 let raw = val.trim().to_string();
                 if raw.starts_with('/') {
@@ -228,7 +274,13 @@ impl NeonePlayApp {
                     let _ = search_app_weak.update(cx, |app, cx| {
                         let matches = app.collect_search_matches(&raw);
                         if let Some(first) = matches.into_iter().next() {
-                            app.focus_or_spawn_search_result(first.uri, window, cx);
+                            app.focus_or_spawn_search_result(
+                                first.uri,
+                                first.matched_row_id,
+                                raw.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     });
                 }
@@ -262,7 +314,7 @@ impl NeonePlayApp {
 
         let app_weak = cx.weak_entity();
         let notification_timeout_input = cx.new(|cx| {
-            let mut inp = SimpleTextInput::new("10", false, cx).with_value(notif_timeout_default);
+            let mut inp = SimpleTextInput::new("5", false, cx).with_value(notif_timeout_default);
             inp.on_submit = Some(Box::new(move |val, _, cx| {
                 let raw = val.to_string();
                 let _ = app_weak.update(cx, |app, cx| {
@@ -370,7 +422,10 @@ impl NeonePlayApp {
             live_watch_gen: 0,
             viewport_save_seq: 0,
             viewport_save_pending: false,
+            viewport_anim_gen: 0,
+            last_viewport_size: Cell::new((1400.0, 900.0)),
             theme_anim_seq: 0,
+            system_dark_mode,
             history_mode: HistoryViewMode::AllOpenData,
             workflow_tab: WorkflowSubTab::ActionRequests,
             server_form,
@@ -378,11 +433,19 @@ impl NeonePlayApp {
             card_editor,
             hub: HubState::default(),
             toasts: Vec::new(),
+            notification_history: Vec::new(),
+            unread_notifications: 0,
+            notification_center_open: false,
+            notification_center_closing: false,
+            notification_center_anim_seq: 0,
             linked_search_cache: HashMap::new(),
             linked_search_in_flight: false,
             linked_search_gen: 0,
             linked_search_crawled_depth: 0,
             search_results_dismissed: false,
+            search_line_highlight: None,
+            search_highlight_seq: 0,
+            pending_search_focus: None,
         };
 
         // Restore last canvas if present
@@ -393,8 +456,16 @@ impl NeonePlayApp {
         app
     }
 
+    pub fn is_dark_mode(&self) -> bool {
+        match self.config.theme_mode {
+            ThemeMode::System => self.system_dark_mode,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    }
+
     pub fn theme(&self) -> Theme {
-        Theme::for_mode(self.config.dark_mode)
+        Theme::for_mode(self.is_dark_mode())
     }
 
     pub fn persist_config(&mut self) {
@@ -460,19 +531,35 @@ impl NeonePlayApp {
 
     pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         let id = Uuid::new_v4();
+        let msg = text.into();
         let initial_seq = 1;
-        self.toasts.insert(
+
+        // Always record indefinitely in the side Notification Center (newest first)
+        self.notification_history.insert(
             0,
-            ToastMessage {
+            NotificationEntry {
                 id,
-                text: text.into(),
+                text: msg.clone(),
                 is_error,
-                hovered: false,
-                timer_seq: initial_seq,
+                timestamp: Utc::now().format("%H:%M:%S").to_string(),
             },
         );
-        self.toasts.truncate(5);
-        self.schedule_toast_dismiss(id, initial_seq, cx);
+        if !self.notification_center_open {
+            self.unread_notifications = self.unread_notifications.saturating_add(1);
+            self.toasts.insert(
+                0,
+                ToastMessage {
+                    id,
+                    text: msg,
+                    is_error,
+                    hovered: false,
+                    timer_seq: initial_seq,
+                    dismissing: false,
+                },
+            );
+            self.toasts.truncate(5);
+            self.schedule_toast_dismiss(id, initial_seq, cx);
+        }
         cx.notify();
     }
 
@@ -483,13 +570,11 @@ impl NeonePlayApp {
                 .timer(std::time::Duration::from_secs(secs))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                let should_remove = app
-                    .toasts
-                    .iter()
-                    .any(|t| t.id == id && t.timer_seq == seq && !t.hovered);
-                if should_remove {
-                    app.toasts.retain(|t| t.id != id);
-                    cx.notify();
+                let should_dismiss = app.toasts.iter().any(|t| {
+                    t.id == id && t.timer_seq == seq && !t.hovered && !t.dismissing
+                });
+                if should_dismiss {
+                    app.dismiss_toast(id, cx);
                 }
             });
         })
@@ -498,7 +583,7 @@ impl NeonePlayApp {
 
     pub fn set_toast_hovered(&mut self, id: Uuid, hovered: bool, cx: &mut Context<Self>) {
         let next_seq = {
-            let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) else {
+            let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id && !t.dismissing) else {
                 return;
             };
             if toast.hovered == hovered {
@@ -514,8 +599,84 @@ impl NeonePlayApp {
         cx.notify();
     }
 
+    /// Dismiss a floating toast with a smooth swipe-out transition to the right.
     pub fn dismiss_toast(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        self.toasts.retain(|t| t.id != id);
+        let started = if let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) {
+            if toast.dismissing {
+                false
+            } else {
+                toast.dismissing = true;
+                toast.hovered = false;
+                toast.timer_seq = toast.timer_seq.wrapping_add(1);
+                true
+            }
+        } else {
+            false
+        };
+        if !started {
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(260))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.toasts.retain(|t| t.id != id);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_notification_center(&mut self, cx: &mut Context<Self>) {
+        if self.notification_center_open {
+            self.close_notification_center(cx);
+        } else {
+            self.active_menu = None;
+            self.closing_menu = None;
+            self.search_results_dismissed = true;
+            self.notification_center_closing = false;
+            self.notification_center_open = true;
+            self.notification_center_anim_seq = self.notification_center_anim_seq.wrapping_add(1);
+            self.unread_notifications = 0;
+            // Clear transient floating toasts when opening the center (they're all in history)
+            self.toasts.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn close_notification_center(&mut self, cx: &mut Context<Self>) {
+        if !self.notification_center_open {
+            return;
+        }
+        self.notification_center_open = false;
+        self.notification_center_closing = true;
+        self.notification_center_anim_seq = self.notification_center_anim_seq.wrapping_add(1);
+        let seq = self.notification_center_anim_seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(260))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.notification_center_anim_seq == seq {
+                    app.notification_center_closing = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn remove_notification_history_item(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.notification_history.retain(|n| n.id != id);
+        cx.notify();
+    }
+
+    pub fn clear_notification_history(&mut self, cx: &mut Context<Self>) {
+        self.notification_history.clear();
+        self.unread_notifications = 0;
         cx.notify();
     }
 
@@ -804,14 +965,15 @@ impl NeonePlayApp {
                 .find_server_for_uri(&node.uri)
                 .map(|s| s.org_name.as_str())
                 .unwrap_or(node.host_fallback_cached.as_str());
-            if let Some((rank, snippet)) = match_loaded_node_full_text(node, org_name, q) {
+            if let Some(hit) = match_loaded_node_full_text(node, org_name, q) {
                 results.push(SearchMatch {
                     uri: node.uri.clone(),
                     type_short: node.type_short_name().to_string(),
                     short_id: node.short_id().to_string(),
                     depth: 0,
-                    snippet,
-                    rank,
+                    snippet: hit.snippet,
+                    rank: hit.rank,
+                    matched_row_id: hit.matched_row_id,
                 });
             }
         }
@@ -826,14 +988,15 @@ impl NeonePlayApp {
                     .find_server_for_uri(&obj.uri)
                     .map(|s| s.org_name.as_str())
                     .unwrap_or(obj.host_fallback.as_str());
-                if let Some((rank, snippet)) = match_linked_object_full_text(obj, org_name, q) {
+                if let Some(hit) = match_linked_object_full_text(obj, org_name, q) {
                     results.push(SearchMatch {
                         uri: obj.uri.clone(),
                         type_short: obj.type_short.clone(),
                         short_id: obj.short_id.clone(),
                         depth: obj.depth,
-                        snippet,
-                        rank,
+                        snippet: hit.snippet,
+                        rank: hit.rank,
+                        matched_row_id: hit.matched_row_id,
                     });
                 }
             }
@@ -849,53 +1012,167 @@ impl NeonePlayApp {
         results
     }
 
-    /// Center the viewport on a loaded card, bring it to front, and select it.
+    /// Smoothly animate the canvas viewport (pan + zoom) to `target` over ~240ms.
+    /// Automatically yields if the user pans, zooms, or starts another transition.
+    pub fn animate_viewport_to(&mut self, target: CanvasViewport, cx: &mut Context<Self>) {
+        let start = sanitize_viewport(self.viewport);
+        let target = sanitize_viewport(target);
+        self.viewport_anim_gen = self.viewport_anim_gen.wrapping_add(1);
+        let anim_gen = self.viewport_anim_gen;
+
+        if (start.x - target.x).abs() < 0.5
+            && (start.y - target.y).abs() < 0.5
+            && (start.zoom - target.zoom).abs() < 0.002
+        {
+            self.viewport = target;
+            self.persist_config();
+            cx.notify();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            const STEPS: usize = 15;
+            for step in 1..=STEPS {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let linear = (step as f32) / (STEPS as f32);
+                let ease = 1.0 - (1.0 - linear).powi(3);
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.viewport_anim_gen != anim_gen
+                            || app.panning_canvas.is_some()
+                            || app.dragging_node.is_some()
+                        {
+                            return false;
+                        }
+                        app.viewport = sanitize_viewport(CanvasViewport {
+                            x: start.x + (target.x - start.x) * ease,
+                            y: start.y + (target.y - start.y) * ease,
+                            zoom: start.zoom + (target.zoom - start.zoom) * ease,
+                        });
+                        if step == STEPS {
+                            app.persist_config();
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Trigger a soft 2-second pulsing background highlight on a matched card row (or card header).
+    pub fn trigger_search_line_highlight(
+        &mut self,
+        uri: String,
+        row_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_highlight_seq = self.search_highlight_seq.wrapping_add(1);
+        let seq = self.search_highlight_seq;
+        self.search_line_highlight = Some(SearchLineHighlight { uri, row_id, seq });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2150))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .search_line_highlight
+                    .as_ref()
+                    .is_some_and(|h| h.seq == seq)
+                {
+                    app.search_line_highlight = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Smoothly zoom & center onto a loaded card, expand it if a property row matched, and softly pulse the line.
     pub fn focus_node_in_viewport(
         &mut self,
         uri: &str,
-        window: &mut Window,
+        matched_row_id: Option<String>,
+        viewport_size: (f32, f32),
         cx: &mut Context<Self>,
     ) {
+        let mut expanded_now = false;
+        if let Some(node) = self.nodes.get_mut(uri) {
+            if matched_row_id.is_some() && node.expansion != ExpansionState::Expanded {
+                let is_adding = self.card_editor.adding_on_card.as_deref() == Some(uri);
+                node.prev_body_height = node.estimated_card_height(is_adding);
+                node.expansion = ExpansionState::Expanded;
+                node.expand_anim_seq = node.expand_anim_seq.wrapping_add(1);
+                expanded_now = true;
+            }
+        } else {
+            return;
+        }
+        if expanded_now {
+            self.invalidate_card_height(uri);
+        }
+
         let Some(node) = self.nodes.get(uri) else {
             return;
         };
         let is_adding = self.card_editor.adding_on_card.as_deref() == Some(uri);
-        let h = self
-            .measured_card_heights
-            .borrow()
-            .get(uri)
-            .copied()
-            .unwrap_or_else(|| node.estimated_card_height(is_adding));
-        let cx_world = node.position.x + CARD_WIDTH * 0.5;
-        let cy_world = node.position.y + h * 0.5;
-        let vp_sz = window.viewport_size();
-        let vw: f32 = vp_sz.width.into();
-        let vh: f32 = vp_sz.height.into();
-        let vp = sanitize_viewport(self.viewport);
-        self.viewport = sanitize_viewport(CanvasViewport {
-            x: vw * 0.5 - cx_world * vp.zoom,
-            y: (vh + HEADER_HEIGHT) * 0.5 - cy_world * vp.zoom,
-            zoom: vp.zoom,
-        });
+        let h = if expanded_now {
+            node.estimated_card_height(is_adding)
+        } else {
+            self.measured_card_heights
+                .borrow()
+                .get(uri)
+                .copied()
+                .unwrap_or_else(|| node.estimated_card_height(is_adding))
+        };
+        let target_vp = compute_focus_viewport(
+            node.position,
+            CARD_WIDTH,
+            h,
+            viewport_size.0,
+            viewport_size.1,
+        );
         self.bring_node_to_front(uri);
         self.hub.selected_lo_uri = Some(uri.to_string());
-        self.persist_config();
-        cx.notify();
+        self.animate_viewport_to(target_vp, cx);
+        self.trigger_search_line_highlight(uri.to_string(), matched_row_id, cx);
     }
 
-    /// Jump to a search result: if already loaded, focus it; if discovered via linked-object search,
-    /// materialize its connecting path onto the canvas with edges and focus the target card.
+    /// Jump to a search result: if already loaded, smoothly zoom & pulse the found line; if discovered
+    /// via linked-object search, materialize its connecting path onto the canvas, zoom, and pulse once loaded.
     pub fn focus_or_spawn_search_result(
         &mut self,
         uri: String,
+        matched_row_id: Option<String>,
+        query: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.search_results_dismissed = true;
+        let vp_sz = window.viewport_size();
+        let vw: f32 = vp_sz.width.into();
+        let vh: f32 = vp_sz.height.into();
+        self.last_viewport_size.set((vw, vh));
+
         if self.nodes.contains_key(&uri) {
-            self.focus_node_in_viewport(&uri, window, cx);
+            self.pending_search_focus = None;
+            self.focus_node_in_viewport(&uri, matched_row_id, (vw, vh), cx);
             return;
         }
+
+        self.pending_search_focus = Some(PendingSearchFocus {
+            uri: uri.clone(),
+            query,
+            matched_row_id: matched_row_id.clone(),
+        });
 
         // Reconstruct chain from loaded root -> ... -> target via linked_search_cache
         let mut chain: Vec<(String, String, String, String)> = Vec::new();
@@ -934,7 +1211,7 @@ impl NeonePlayApp {
                 self.linked_search_cache.remove(&child_uri);
             }
         }
-        self.focus_node_in_viewport(&uri, window, cx);
+        self.focus_node_in_viewport(&uri, matched_row_id, (vw, vh), cx);
         self.show_toast(
             format!("Opened linked object '{}'", short_uri_tail(&uri)),
             false,
@@ -942,12 +1219,23 @@ impl NeonePlayApp {
         );
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.config.dark_mode = !self.config.dark_mode;
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.config.theme_mode = mode;
+        let dark = self.is_dark_mode();
+        self.config.dark_mode = dark;
         self.theme_anim_seq = self.theme_anim_seq.wrapping_add(1);
-        text_input::set_input_dark_mode(self.config.dark_mode);
+        text_input::set_input_dark_mode(dark);
         self.persist_config();
         cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = if self.is_dark_mode() {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.set_theme_mode(next, cx);
     }
 
     pub fn open_menu(&mut self, tab: MenuTab, cx: &mut Context<Self>) {
@@ -960,6 +1248,8 @@ impl NeonePlayApp {
             } else {
                 self.prev_menu_tab = tab;
             }
+            self.notification_center_open = false;
+            self.notification_center_closing = false;
             self.closing_menu = None;
             self.active_menu = Some(tab);
             if was_closed {
@@ -1576,6 +1866,28 @@ impl NeonePlayApp {
                 app.linked_search_cache.remove(&uri);
                 app.linked_search_crawled_depth = 0;
                 app.invalidate_card_height(&uri);
+                if app
+                    .pending_search_focus
+                    .as_ref()
+                    .is_some_and(|p| p.uri == uri)
+                {
+                    if let Some(pending) = app.pending_search_focus.take() {
+                        let resolved_row = app
+                            .nodes
+                            .get(&uri)
+                            .and_then(|n| {
+                                let org = app
+                                    .find_server_for_uri(&uri)
+                                    .map(|s| s.org_name.as_str())
+                                    .unwrap_or(n.host_fallback_cached.as_str());
+                                match_loaded_node_full_text(n, org, &pending.query)
+                                    .and_then(|hit| hit.matched_row_id)
+                            })
+                            .or(pending.matched_row_id);
+                        let vp_size = app.last_viewport_size.get();
+                        app.focus_node_in_viewport(&uri, resolved_row, vp_size, cx);
+                    }
+                }
                 if let Some(err_msg) = fetch_err_toast {
                     app.show_toast(err_msg, true, cx);
                 }
@@ -2501,10 +2813,284 @@ impl NeonePlayApp {
         }
         cx.notify();
     }
+    fn render_notification_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let closing = self.notification_center_closing;
+        let anim_seq = self.notification_center_anim_seq;
+        let count = self.notification_history.len();
+        let drawer_anim_id =
+            gpui::ElementId::Name(format!("notif-center-drawer-{anim_seq}").into());
+
+        div()
+            .id("notification-center-drawer")
+            .occlude()
+            .absolute()
+            .top(px(HEADER_HEIGHT))
+            .bottom_0()
+            .right_0()
+            .w(px(380.0))
+            .bg(theme.modal_bg)
+            .border_l_1()
+            .border_color(theme.card_border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_pinch(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            // Header
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .bg(theme.card_header_bg)
+                    .border_b_1()
+                    .border_color(theme.card_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(crate::icons::icon_px(
+                                crate::icons::Icon::Bell,
+                                15.0,
+                                theme.accent_text,
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(format!("Notifications ({count})")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("notif-center-clear-all")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .hover(|s| s.bg(theme.pill_bg))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_secondary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_notification_history(cx);
+                                        }))
+                                        .child("Clear all"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("notif-center-close")
+                                    .cursor_pointer()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .hover(|s| s.bg(theme.pill_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_notification_center(cx);
+                                    }))
+                                    .child(crate::icons::icon_px(
+                                        crate::icons::Icon::Close,
+                                        14.0,
+                                        theme.text_secondary,
+                                    )),
+                            ),
+                    ),
+            )
+            // Indefinite scrollable notification list
+            .child(
+                div()
+                    .id("notif-center-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .when(self.notification_history.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .py_8()
+                                .px_4()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_secondary)
+                                        .child("No notifications yet"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .text_center()
+                                        .child("All notifications are kept here indefinitely until cleared."),
+                                ),
+                        )
+                    })
+                    .children(
+                        self.notification_history
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, item)| {
+                                let nid = item.id;
+                                let item_anim_id = gpui::ElementId::Name(
+                                    format!("notif-center-item-{nid}-{anim_seq}").into(),
+                                );
+                                let stagger_ms = (idx.min(10) as u64) * 35;
+                                let total_ms = 260 + stagger_ms;
+                                let start_frac = (stagger_ms as f32) / (total_ms as f32);
+                                div()
+                                    .id(gpui::ElementId::Name(
+                                        format!("notif-history-{nid}").into(),
+                                    ))
+                                    .relative()
+                                    .w_full()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded_xl()
+                                    .bg(if item.is_error {
+                                        theme.danger_soft
+                                    } else {
+                                        theme.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if item.is_error {
+                                        theme.danger
+                                    } else {
+                                        theme.card_border
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .mt(px(5.0))
+                                            .size(px(8.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(if item.is_error {
+                                                theme.danger
+                                            } else {
+                                                theme.accent
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(if item.is_error {
+                                                        theme.danger_text
+                                                    } else {
+                                                        theme.text_primary
+                                                    })
+                                                    .child(item.text.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(item.timestamp.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(gpui::ElementId::Name(
+                                                format!("notif-history-del-{nid}").into(),
+                                            ))
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .size(px(22.0))
+                                            .rounded_md()
+                                            .hover(|s| s.bg(theme.pill_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_notification_history_item(nid, cx);
+                                            }))
+                                            .child(crate::icons::icon_px(
+                                                crate::icons::Icon::Close,
+                                                12.0,
+                                                theme.text_muted,
+                                            )),
+                                    )
+                                    .with_animation(
+                                        item_anim_id,
+                                        gpui::Animation::new(std::time::Duration::from_millis(
+                                            total_ms,
+                                        ))
+                                        .with_easing(gpui::ease_out_quint()),
+                                        move |el, t| {
+                                            if closing {
+                                                el.left(px(t * 360.0)).opacity(1.0 - t)
+                                            } else {
+                                                let local_t = ((t - start_frac)
+                                                    / (1.0 - start_frac).max(0.01))
+                                                .clamp(0.0, 1.0);
+                                                el.left(px((1.0 - local_t) * 340.0))
+                                                    .opacity(local_t)
+                                            }
+                                        },
+                                    )
+                            }),
+                    ),
+            )
+            .with_animation(
+                drawer_anim_id,
+                gpui::Animation::new(std::time::Duration::from_millis(260))
+                    .with_easing(gpui::ease_out_quint()),
+                move |el, t| {
+                    let p = if closing { 1.0 - t } else { t };
+                    el.right(px(-(1.0 - p) * 380.0)).opacity(p)
+                },
+            )
+    }
 }
 
 impl Render for NeonePlayApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sys_dark = detect_system_dark_mode(Some(window));
+        if sys_dark != self.system_dark_mode {
+            self.system_dark_mode = sys_dark;
+            text_input::set_input_dark_mode(self.is_dark_mode());
+        }
         let theme = self.theme();
 
         div()
@@ -2521,111 +3107,135 @@ impl Render for NeonePlayApp {
             .when(self.active_menu.is_some() || self.closing_menu.is_some(), |el| {
                 el.child(self.render_unified_menu(window, cx))
             })
-            // Toast notifications (top-right below the header; auto-dismiss after configured delay unless hovered)
-            .when(!self.toasts.is_empty(), |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(HEADER_HEIGHT + 12.0))
-                        .right_4()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap_2()
-                        .children(self.toasts.clone().into_iter().map(|toast| {
-                            let tid = toast.id;
-                            let toast_box_id =
-                                gpui::ElementId::Name(format!("toast-box-{tid}").into());
-                            let toast_anim_id =
-                                gpui::ElementId::Name(format!("toast-anim-{tid}").into());
-                            let dismiss_id =
-                                gpui::ElementId::Name(format!("dismiss-toast-{tid}").into());
-                            div()
-                                .id(toast_box_id)
-                                .hover_listener_mode(
-                                    gpui::HoverListenerMode::InputModalityIndependent,
-                                )
-                                .on_hover(cx.listener(move |this, &hovered, _, cx| {
-                                    this.set_toast_hovered(tid, hovered, cx);
-                                }))
-                                .max_w(px(420.0))
-                                .px_4()
-                                .py_2p5()
-                                .rounded_xl()
-                                .shadow_lg()
-                                .bg(if toast.is_error {
-                                    theme.danger
-                                } else {
-                                    theme.card_bg
-                                })
-                                .border_1()
-                                .border_color(if toast.is_error {
-                                    theme.danger
-                                } else if toast.hovered {
-                                    theme.accent_border
-                                } else {
-                                    theme.card_border
-                                })
-                                .text_color(if toast.is_error {
-                                    rgb(0xffffff)
-                                } else {
-                                    theme.text_primary
-                                })
-                                .text_sm()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    div()
-                                        .size(px(8.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(if toast.is_error {
-                                            rgb(0xffffff)
-                                        } else {
-                                            theme.accent
-                                        }),
-                                )
-                                .child(div().flex_1().min_w_0().child(toast.text))
-                                .child(
-                                    div()
-                                        .id(dismiss_id)
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .size(px(22.0))
-                                        .rounded_md()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(|s| {
-                                            s.bg(if toast.is_error {
-                                                theme.danger_soft
-                                            } else {
-                                                theme.pill_bg
-                                            })
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismiss_toast(tid, cx);
-                                        }))
-                                        .child(crate::icons::icon_px(
-                                            crate::icons::Icon::Close,
-                                            13.0,
-                                            if toast.is_error {
+            // Right-side Notification Center drawer (indefinite log; notifications swipe in from the right)
+            .when(
+                self.notification_center_open || self.notification_center_closing,
+                |el| el.child(self.render_notification_center(cx)),
+            )
+            // Toast notifications (top-right below the header; auto-dismiss after configured delay unless hovered; swipe out to right)
+            .when(
+                !self.toasts.is_empty() && !self.notification_center_open,
+                |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(HEADER_HEIGHT + 12.0))
+                            .right_4()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap_2()
+                            .children(self.toasts.clone().into_iter().map(|toast| {
+                                let tid = toast.id;
+                                let dismissing = toast.dismissing;
+                                let toast_box_id =
+                                    gpui::ElementId::Name(format!("toast-box-{tid}").into());
+                                let toast_anim_id = gpui::ElementId::Name(
+                                    format!(
+                                        "toast-{}-{tid}",
+                                        if dismissing { "out" } else { "in" }
+                                    )
+                                    .into(),
+                                );
+                                let dismiss_id =
+                                    gpui::ElementId::Name(format!("dismiss-toast-{tid}").into());
+                                div()
+                                    .id(toast_box_id)
+                                    .relative()
+                                    .hover_listener_mode(
+                                        gpui::HoverListenerMode::InputModalityIndependent,
+                                    )
+                                    .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                                        this.set_toast_hovered(tid, hovered, cx);
+                                    }))
+                                    .max_w(px(420.0))
+                                    .px_4()
+                                    .py_2p5()
+                                    .rounded_xl()
+                                    .shadow_lg()
+                                    .bg(if toast.is_error {
+                                        theme.danger
+                                    } else {
+                                        theme.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if toast.is_error {
+                                        theme.danger
+                                    } else if toast.hovered {
+                                        theme.accent_border
+                                    } else {
+                                        theme.card_border
+                                    })
+                                    .text_color(if toast.is_error {
+                                        rgb(0xffffff)
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .text_sm()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(8.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(if toast.is_error {
                                                 rgb(0xffffff)
                                             } else {
-                                                theme.text_secondary
-                                            },
-                                        )),
-                                )
-                                .with_animation(toast_anim_id, transition_200ms(), |el, t| {
-                                    el.opacity(t).mt(px((1.0 - t) * -8.0))
-                                })
-                        })),
-                )
-            })
+                                                theme.accent
+                                            }),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(toast.text))
+                                    .child(
+                                        div()
+                                            .id(dismiss_id)
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .size(px(22.0))
+                                            .rounded_md()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| {
+                                                s.bg(if toast.is_error {
+                                                    theme.danger_soft
+                                                } else {
+                                                    theme.pill_bg
+                                                })
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_toast(tid, cx);
+                                            }))
+                                            .child(crate::icons::icon_px(
+                                                crate::icons::Icon::Close,
+                                                13.0,
+                                                if toast.is_error {
+                                                    rgb(0xffffff)
+                                                } else {
+                                                    theme.text_secondary
+                                                },
+                                            )),
+                                    )
+                                    .with_animation(
+                                        toast_anim_id,
+                                        gpui::Animation::new(std::time::Duration::from_millis(240))
+                                            .with_easing(gpui::ease_out_quint()),
+                                        move |el, t| {
+                                            if dismissing {
+                                                el.left(px(t * 440.0)).opacity(1.0 - t)
+                                            } else {
+                                                el.left(px((1.0 - t) * 420.0)).opacity(t)
+                                            }
+                                        },
+                                    )
+                            })),
+                    )
+                },
+            )
     }
 }
 

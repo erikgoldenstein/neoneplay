@@ -21,9 +21,10 @@ use crate::state::{
     CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState, MenuTab,
     compute_edge_geometry, compute_floating_edge_anchors, compute_self_loop_anchors,
     fit_viewport_to_nodes, format_display_value, is_rect_in_viewport, match_loaded_node_full_text,
-    quantize_rem_size_px, sanitize_viewport, short_iri_name, short_uri_tail, zoom_viewport_at,
+    quantize_rem_size_px, sanitize_viewport, search_pulse_intensity, short_iri_name,
+    short_uri_tail, zoom_viewport_at,
 };
-use crate::theme::{parse_hex_color, transition_200ms};
+use crate::theme::{lerp_rgba, parse_hex_color, transition_200ms};
 
 /// Convert a 1x-zoom pixel measurement into `Rems` so it scales proportionally
 /// inside `RemSizeScope` (where `1rem = 16.0 * viewport.zoom`).
@@ -177,6 +178,7 @@ impl NeonePlayApp {
         let vp_size = window.viewport_size();
         let vw: f32 = vp_size.width.into();
         let vh: f32 = vp_size.height.into();
+        self.last_viewport_size.set((vw, vh));
         const CULL_MARGIN: f32 = 120.0;
 
         let modal_open = self.active_menu.is_some() || self.closing_menu.is_some();
@@ -418,6 +420,7 @@ impl NeonePlayApp {
                     if this.active_menu.is_some() || this.closing_menu.is_some() {
                         return;
                     }
+                    this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
                     this.search_results_dismissed = true;
                     let mx: f32 = event.position.x.into();
                     let my: f32 = event.position.y.into();
@@ -470,6 +473,7 @@ impl NeonePlayApp {
                 if this.active_menu.is_some() || this.closing_menu.is_some() {
                     return;
                 }
+                this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
                 if event.source == ScrollSource::Touch {
                     let (dx, dy) = match event.delta {
                         gpui::ScrollDelta::Lines(p) => (p.x * 24.0, p.y * 24.0),
@@ -508,6 +512,7 @@ impl NeonePlayApp {
                 if this.active_menu.is_some() || this.closing_menu.is_some() {
                     return;
                 }
+                this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
                 if !event.delta.is_finite() || event.delta.abs() < 1e-5 {
                     return;
                 }
@@ -1106,16 +1111,29 @@ impl NeonePlayApp {
                     }
                 }),
             )
-            // Card Header (drag handle + double-click to expand/collapse)
-            .child(
-                div()
+            // Card Header (drag handle + double-click to expand/collapse; softly pulses 2s on header search match)
+            .child({
+                let header_base_bg = if node.error.is_some() {
+                    theme.card_error_bg
+                } else {
+                    theme.card_header_bg
+                };
+                let header_pulse_seq = self
+                    .search_line_highlight
+                    .as_ref()
+                    .filter(|h| h.uri == node.uri && h.row_id.is_none())
+                    .map(|h| h.seq);
+                let pulse_tint = gpui::Rgba {
+                    r: theme.accent.r,
+                    g: theme.accent.g,
+                    b: theme.accent.b,
+                    a: if theme.dark { 0.24 } else { 0.16 },
+                };
+
+                let header_el = div()
                     .id(ElementId::Name(format!("hdr-{}", node.uri).into()))
                     .w_full()
-                    .bg(if node.error.is_some() {
-                        theme.card_error_bg
-                    } else {
-                        theme.card_header_bg
-                    })
+                    .bg(header_base_bg)
                     .when(expansion != ExpansionState::Closed, |el| {
                         el.border_b_1().border_color(theme.card_border)
                     })
@@ -1601,8 +1619,24 @@ impl NeonePlayApp {
                                             ),
                                     ),
                             ),
-                    ),
-            )
+                    );
+                if let Some(seq) = header_pulse_seq {
+                    let pulse_id =
+                        ElementId::Name(format!("search-hdr-pulse-{}-{seq}", node.uri).into());
+                    header_el
+                        .with_animation(
+                            pulse_id,
+                            gpui::Animation::new(std::time::Duration::from_millis(2000)),
+                            move |el, t| {
+                                let intensity = search_pulse_intensity(t);
+                                el.bg(lerp_rgba(header_base_bg, pulse_tint, intensity))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    header_el.into_any_element()
+                }
+            })
             // Expanded Property List, Inline Add/Edit Composer & Action Footer
             .when(expansion != ExpansionState::Closed, |el| {
                 let target_props_h = if expansion == ExpansionState::Folded {
@@ -2086,14 +2120,28 @@ impl NeonePlayApp {
             row.label.clone()
         };
 
+        let pulse_seq = self
+            .search_line_highlight
+            .as_ref()
+            .filter(|h| h.uri == card_uri && h.row_id.as_deref() == Some(row.id.as_str()))
+            .map(|h| h.seq);
+        let pulse_tint = gpui::Rgba {
+            r: theme.accent.r,
+            g: theme.accent.g,
+            b: theme.accent.b,
+            a: if theme.dark { 0.24 } else { 0.16 },
+        };
+
         // Clean section sub-header for embedded objects (never shows raw `_:b1` blank node IDs!)
         if row.is_embedded_obj {
             let class_name = format_display_value(row);
-            return div()
+            let sub_el = div()
                 .w_full()
                 .pl(indent_r)
+                .px_1p5()
                 .pt_1()
                 .pb_0p5()
+                .rounded_md()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2118,8 +2166,24 @@ impl NeonePlayApp {
                         .text_color(theme.text_muted)
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .child(class_name),
-                )
-                .into_any_element();
+                );
+            return if let Some(seq) = pulse_seq {
+                let pulse_id =
+                    ElementId::Name(format!("search-row-pulse-{}-{seq}", row.id).into());
+                let base_bg = rgba(0x00000000);
+                sub_el
+                    .with_animation(
+                        pulse_id,
+                        gpui::Animation::new(std::time::Duration::from_millis(2000)),
+                        move |el, t| {
+                            let intensity = search_pulse_intensity(t);
+                            el.bg(lerp_rgba(base_bg, pulse_tint, intensity))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                sub_el.into_any_element()
+            };
         }
 
         let staged = node.staged_changes.get(&row.id);
@@ -2181,24 +2245,20 @@ impl NeonePlayApp {
             FieldDiffKind::Removed => "removed".to_string(),
         });
 
-        div()
+        let row_inner = div()
             .w_full()
-            .pl(indent_r)
-            .child(
-                div()
-                    .w_full()
-                    .px_1p5()
-                    .py_1()
-                    .rounded_md()
-                    .bg(row_bg)
-                    .when(row.indentation > 0, |el| {
-                        el.border_l_2().border_color(theme.card_border).pl_2()
-                    })
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
+            .px_1p5()
+            .py_1()
+            .rounded_md()
+            .bg(row_bg)
+            .when(row.indentation > 0, |el| {
+                el.border_l_2().border_color(theme.card_border).pl_2()
+            })
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .text_xs()
                     // Property label column
                     .child(
                         div()
@@ -2498,8 +2558,28 @@ impl NeonePlayApp {
                                     ),
                             )
                         }
-                    }),
-            )
+                    });
+
+        let row_rendered: AnyElement = if let Some(seq) = pulse_seq {
+            let pulse_id = ElementId::Name(format!("search-row-pulse-{}-{seq}", row.id).into());
+            row_inner
+                .with_animation(
+                    pulse_id,
+                    gpui::Animation::new(std::time::Duration::from_millis(2000)),
+                    move |el, t| {
+                        let intensity = search_pulse_intensity(t);
+                        el.bg(lerp_rgba(row_bg, pulse_tint, intensity))
+                    },
+                )
+                .into_any_element()
+        } else {
+            row_inner.into_any_element()
+        };
+
+        div()
+            .w_full()
+            .pl(indent_r)
+            .child(row_rendered)
             .into_any_element()
     }
 
