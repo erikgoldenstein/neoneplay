@@ -20,12 +20,21 @@ impl NeonePlayApp {
         let trimmed_search = search_text.trim();
         let is_uri = is_valid_http_url(trimmed_search);
         let is_command = trimmed_search.starts_with('/');
+        let is_text_search = !trimmed_search.is_empty() && !is_uri && !is_command;
         let cmd_matches = if is_command {
             matching_slash_commands(trimmed_search)
         } else {
             Vec::new()
         };
         let can_run_cmd = is_command && resolve_slash_command(trimmed_search).is_some();
+        let search_matches = if is_text_search && !self.search_results_dismissed && self.active_menu.is_none() {
+            self.collect_search_matches(trimmed_search)
+        } else {
+            Vec::new()
+        };
+        let linked_enabled = self.config.search_linked_objects;
+        let linked_depth = self.config.search_linked_depth.clamp(1, 10);
+        let linked_scanning = self.linked_search_in_flight;
         let selected_count = self.hub.selected_nodes.len();
         let ont_count = self.ontology.active_sources.len();
         let live_watch = self.hub.live_watch_enabled;
@@ -131,6 +140,72 @@ impl NeonePlayApp {
                             .items_center()
                             .child(self.search_input.clone()),
                     )
+                    // 1-click toggle for deep linked-object search when performing full-text search
+                    .when(is_text_search, |el| {
+                        el.child(
+                            div()
+                                .id("search-linked-toggle")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_full()
+                                .bg(if linked_enabled {
+                                    theme.accent_soft
+                                } else {
+                                    theme.pill_bg
+                                })
+                                .border_1()
+                                .border_color(if linked_enabled {
+                                    theme.accent_border
+                                } else {
+                                    theme.card_border
+                                })
+                                .hover(|s| s.bg(theme.accent_soft))
+                                .text_color(if linked_enabled {
+                                    theme.accent_text
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_search_linked_objects(cx);
+                                }))
+                                .child(if linked_enabled {
+                                    if linked_scanning {
+                                        format!("Linked ({linked_depth})…")
+                                    } else {
+                                        format!("Linked ({linked_depth})")
+                                    }
+                                } else {
+                                    format!("+ Linked ({linked_depth})")
+                                }),
+                        )
+                    })
+                    .when(!search_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("search-clear-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .size(px(24.0))
+                                .rounded_full()
+                                .hover(|s| s.bg(theme.pill_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_input
+                                        .update(cx, |inp, cx| inp.set_value("", cx));
+                                    this.add_node_mode = false;
+                                    this.search_results_dismissed = false;
+                                    cx.notify();
+                                }))
+                                .child(icon_px(Icon::Close, 13.0, theme.text_muted)),
+                        )
+                    })
                     .when(is_command, |el| {
                         let raw_cmd = search_text.trim().to_string();
                         el.child(
@@ -289,6 +364,274 @@ impl NeonePlayApp {
                                 })),
                         )
                     })
+                    // Floating Full-Text Search Results dropdown (loaded objects + optional linked objects)
+                    .when(
+                        is_text_search
+                            && !self.search_results_dismissed
+                            && self.active_menu.is_none(),
+                        |el| {
+                            let total_hits = search_matches.len();
+                            let loaded_hits =
+                                search_matches.iter().filter(|m| m.depth == 0).count();
+                            let linked_hits = total_hits.saturating_sub(loaded_hits);
+                            let summary = if linked_enabled {
+                                if linked_scanning {
+                                    format!(
+                                        "{loaded_hits} loaded · {linked_hits} linked · scanning up to {linked_depth} deep…"
+                                    )
+                                } else {
+                                    format!(
+                                        "{total_hits} match(es) ({loaded_hits} loaded · {linked_hits} linked, depth {linked_depth})"
+                                    )
+                                }
+                            } else {
+                                format!("{loaded_hits} match(es) in loaded objects")
+                            };
+
+                            el.child(
+                                div()
+                                    .id("full-text-search-results")
+                                    .occlude()
+                                    .absolute()
+                                    .top(px(52.0))
+                                    .left_0()
+                                    .right_0()
+                                    .rounded_xl()
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.card_border)
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_scroll(|_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_pinch(|_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    // Results header bar
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .bg(theme.card_header_bg)
+                                            .border_b_1()
+                                            .border_color(theme.card_border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text_muted)
+                                                    .child(summary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("search-results-hide-btn")
+                                                    .cursor_pointer()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .hover(|s| s.bg(theme.pill_bg))
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.search_results_dismissed = true;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Hide"),
+                                            ),
+                                    )
+                                    // Scrollable results body
+                                    .child(
+                                        div()
+                                            .id("full-text-search-results-scroll")
+                                            .max_h(px(320.0))
+                                            .overflow_y_scroll()
+                                            .p_1p5()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .on_scroll(|_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .when(search_matches.is_empty(), |list| {
+                                                list.child(
+                                                    div()
+                                                        .px_3()
+                                                        .py_4()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(theme.text_secondary)
+                                                                .child(if linked_scanning {
+                                                                    "Scanning linked objects…"
+                                                                } else {
+                                                                    "No matching objects found"
+                                                                }),
+                                                        )
+                                                        .when(
+                                                            !linked_enabled
+                                                                && !self.nodes.is_empty(),
+                                                            |empty| {
+                                                                empty.child(
+                                                                    div()
+                                                                        .id("search-enable-linked-cta")
+                                                                        .cursor_pointer()
+                                                                        .px_2p5()
+                                                                        .py_1()
+                                                                        .rounded_md()
+                                                                        .bg(theme.accent_soft)
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            theme.accent_border,
+                                                                        )
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme.accent_text,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.toggle_search_linked_objects(cx);
+                                                                            },
+                                                                        ))
+                                                                        .child(format!(
+                                                                            "Also search linked objects ({linked_depth} levels deep)"
+                                                                        )),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                            })
+                                            .children(search_matches.into_iter().take(25).map(
+                                                |m| {
+                                                    let target_uri = m.uri.clone();
+                                                    let is_linked = m.depth > 0;
+                                                    div()
+                                                        .id(gpui::ElementId::Name(
+                                                            format!("sr-{}", m.uri).into(),
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded_lg()
+                                                        .hover(|s| s.bg(theme.pill_bg))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.focus_or_spawn_search_result(
+                                                                    target_uri.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1p5()
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            div()
+                                                                                .px_1p5()
+                                                                                .py_0p5()
+                                                                                .rounded_md()
+                                                                                .bg(theme.pill_bg)
+                                                                                .border_1()
+                                                                                .border_color(
+                                                                                    theme.card_border,
+                                                                                )
+                                                                                .text_xs()
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme.text_primary,
+                                                                                )
+                                                                                .child(m.type_short),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme.text_secondary,
+                                                                                )
+                                                                                .truncate()
+                                                                                .child(m.short_id),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_md()
+                                                                        .bg(if is_linked {
+                                                                            theme.accent_soft
+                                                                        } else {
+                                                                            theme.success_soft
+                                                                        })
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(if is_linked {
+                                                                            theme.accent_text
+                                                                        } else {
+                                                                            theme.success_text
+                                                                        })
+                                                                        .child(if is_linked {
+                                                                            format!(
+                                                                                "Linked · L{}",
+                                                                                m.depth
+                                                                            )
+                                                                        } else {
+                                                                            "Loaded".to_string()
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.text_muted)
+                                                                .truncate()
+                                                                .child(m.snippet),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            )
+                        },
+                    ),
             )
             // Right pill Action Tray
             .child(

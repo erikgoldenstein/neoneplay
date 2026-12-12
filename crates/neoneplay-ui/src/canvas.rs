@@ -20,8 +20,8 @@ use crate::icons::{Icon, icon_px, icon_rem};
 use crate::state::{
     CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState, MenuTab,
     compute_edge_geometry, compute_floating_edge_anchors, compute_self_loop_anchors,
-    fit_viewport_to_nodes, format_display_value, is_rect_in_viewport, quantize_rem_size_px,
-    sanitize_viewport, short_iri_name, short_uri_tail, zoom_viewport_at,
+    fit_viewport_to_nodes, format_display_value, is_rect_in_viewport, match_loaded_node_full_text,
+    quantize_rem_size_px, sanitize_viewport, short_iri_name, short_uri_tail, zoom_viewport_at,
 };
 use crate::theme::{parse_hex_color, transition_200ms};
 
@@ -371,13 +371,13 @@ impl NeonePlayApp {
                 {
                     return None;
                 }
+                let org_name = server_styles
+                    .iter()
+                    .find(|(s, _)| s.matches_uri(&node.uri))
+                    .map(|(s, _)| s.org_name.as_str())
+                    .unwrap_or(node.host_fallback_cached.as_str());
                 let highlighted = filter_active
-                    && (node.uri.to_lowercase().contains(&search_filter)
-                        || node.type_short_name().to_lowercase().contains(&search_filter)
-                        || node
-                            .rows
-                            .iter()
-                            .any(|r| r.value.to_lowercase().contains(&search_filter)));
+                    && match_loaded_node_full_text(node, org_name, &search_filter).is_some();
                 let card_el = self.render_lo_card(
                     node,
                     highlighted,
@@ -418,6 +418,7 @@ impl NeonePlayApp {
                     if this.active_menu.is_some() || this.closing_menu.is_some() {
                         return;
                     }
+                    this.search_results_dismissed = true;
                     let mx: f32 = event.position.x.into();
                     let my: f32 = event.position.y.into();
                     if this.add_node_mode {

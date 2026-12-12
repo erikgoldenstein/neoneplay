@@ -134,6 +134,8 @@ pub struct LoNodeState {
     pub type_short_cached: String,
     pub last_mod_short_cached: Option<String>,
     pub host_fallback_cached: String,
+    /// Lowercased raw JSON-LD body text cached on load for fast full-text search fallback.
+    pub raw_body_lower_cached: String,
 }
 
 impl LoNodeState {
@@ -164,6 +166,7 @@ impl LoNodeState {
             type_short_cached: "...".to_string(),
             last_mod_short_cached: None,
             host_fallback_cached,
+            raw_body_lower_cached: String::new(),
         }
     }
 
@@ -180,6 +183,12 @@ impl LoNodeState {
             .as_ref()
             .and_then(|r| r.last_modified.as_deref())
             .map(format_timestamp_short);
+        self.raw_body_lower_cached = self
+            .response
+            .as_ref()
+            .and_then(|r| serde_json::to_string(&r.body).ok())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
     }
 
     pub fn type_short_name(&self) -> &str {
@@ -1426,6 +1435,210 @@ pub fn compute_optimal_layout(
     out
 }
 
+pub const MIN_SEARCH_LINKED_DEPTH: u32 = 1;
+pub const MAX_SEARCH_LINKED_DEPTH: u32 = 10;
+
+/// Parse and validate the configured linked-object search depth (1–10 hops).
+pub fn parse_search_linked_depth(raw: &str) -> Result<u32, &'static str> {
+    let trimmed = raw.trim();
+    let depth = trimmed
+        .parse::<u32>()
+        .map_err(|_| "Enter a whole number of levels (1–10)")?;
+    if !(MIN_SEARCH_LINKED_DEPTH..=MAX_SEARCH_LINKED_DEPTH).contains(&depth) {
+        return Err("Linked search depth must be between 1 and 10 levels");
+    }
+    Ok(depth)
+}
+
+/// Cached linked Logistics Object discovered by background BFS crawling (not yet on canvas).
+#[derive(Debug, Clone)]
+pub struct LinkedSearchObject {
+    pub uri: String,
+    pub depth: u32,
+    pub parent_uri: String,
+    pub edge_label: String,
+    pub predicate_iri: String,
+    pub type_short: String,
+    pub short_id: String,
+    pub host_fallback: String,
+    pub rows: Vec<PropertyRow>,
+    pub links: Vec<PropertyLink>,
+    pub raw_body_lower: String,
+}
+
+/// Single full-text search hit across loaded canvas cards or crawled linked objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub uri: String,
+    pub type_short: String,
+    pub short_id: String,
+    /// `0` = already loaded on the canvas; `1..=N` = discovered via linked-object search.
+    pub depth: u32,
+    /// Concise snippet showing the best matched field and value.
+    pub snippet: String,
+    /// Lower rank sorts higher within the same depth bucket.
+    pub rank: u8,
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn match_full_text_core(
+    query: &str,
+    uri: &str,
+    short_id: &str,
+    type_short: &str,
+    org_name: &str,
+    rows: &[PropertyRow],
+    staged: Option<&HashMap<String, StagedChange>>,
+    raw_body_lower: &str,
+) -> Option<(u8, String)> {
+    let q_lower = query.trim().to_lowercase();
+    if q_lower.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = q_lower.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut matched_tokens = vec![false; tokens.len()];
+    let mut best_rank: Option<u8> = None;
+    let mut best_snippet = String::new();
+
+    let mut consider = |rank: u8, haystack_lower: &str, snippet_fn: &dyn Fn() -> String| {
+        let mut hit_count = 0usize;
+        for (i, tok) in tokens.iter().enumerate() {
+            if haystack_lower.contains(tok) {
+                matched_tokens[i] = true;
+                hit_count += 1;
+            }
+        }
+        if hit_count > 0 {
+            // Boost fields that contain ALL query tokens at once
+            let effective_rank = if hit_count == tokens.len() {
+                rank
+            } else {
+                rank.saturating_add(10)
+            };
+            if best_rank.is_none_or(|cur| effective_rank < cur) {
+                best_rank = Some(effective_rank);
+                best_snippet = snippet_fn();
+            }
+        }
+    };
+
+    let type_lower = type_short.to_lowercase();
+    consider(0, &type_lower, &|| format!("Type: {type_short}"));
+
+    let id_lower = short_id.to_lowercase();
+    consider(1, &id_lower, &|| format!("ID: {short_id}"));
+
+    let org_lower = org_name.to_lowercase();
+    consider(2, &org_lower, &|| format!("Server: {org_name}"));
+
+    for row in rows {
+        let disp = format_display_value(row);
+        let combined = format!(
+            "{} {} {} {} {}",
+            row.label, disp, row.value, row.predicate_iri, row.description
+        )
+        .to_lowercase();
+        consider(3, &combined, &|| {
+            truncate_snippet(&format!("{}: {}", row.label, disp), 72)
+        });
+    }
+
+    if let Some(changes) = staged {
+        for ch in changes.values() {
+            let combined = format!("{} {} {}", ch.label, ch.new_value, ch.old_value).to_lowercase();
+            consider(3, &combined, &|| {
+                let shown = if ch.new_value.is_empty() {
+                    &ch.old_value
+                } else {
+                    &ch.new_value
+                };
+                truncate_snippet(&format!("{} (staged): {}", ch.label, shown), 72)
+            });
+        }
+    }
+
+    let uri_lower = uri.to_lowercase();
+    consider(4, &uri_lower, &|| truncate_snippet(uri, 72));
+
+    if !raw_body_lower.is_empty() {
+        consider(5, raw_body_lower, &|| {
+            // Extract a brief window around the first matched token in the JSON-LD body
+            if let Some(pos) = raw_body_lower.find(tokens[0]) {
+                let start = raw_body_lower[..pos]
+                    .char_indices()
+                    .rev()
+                    .nth(18)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let end = raw_body_lower[pos..]
+                    .char_indices()
+                    .nth(48)
+                    .map(|(i, _)| pos + i)
+                    .unwrap_or(raw_body_lower.len());
+                truncate_snippet(&format!("…{}…", &raw_body_lower[start..end]), 72)
+            } else {
+                truncate_snippet(uri, 72)
+            }
+        });
+    }
+
+    if matched_tokens.iter().all(|&m| m) {
+        Some((best_rank.unwrap_or(5), best_snippet))
+    } else {
+        None
+    }
+}
+
+/// Full-text search matcher against a loaded canvas `LoNodeState`.
+pub fn match_loaded_node_full_text(
+    node: &LoNodeState,
+    org_name: &str,
+    query: &str,
+) -> Option<(u8, String)> {
+    match_full_text_core(
+        query,
+        &node.uri,
+        node.short_id(),
+        node.type_short_name(),
+        org_name,
+        &node.rows,
+        Some(&node.staged_changes),
+        &node.raw_body_lower_cached,
+    )
+}
+
+/// Full-text search matcher against a crawled `LinkedSearchObject`.
+pub fn match_linked_object_full_text(
+    obj: &LinkedSearchObject,
+    org_name: &str,
+    query: &str,
+) -> Option<(u8, String)> {
+    match_full_text_core(
+        query,
+        &obj.uri,
+        &obj.short_id,
+        &obj.type_short,
+        org_name,
+        &obj.rows,
+        None,
+        &obj.raw_body_lower,
+    )
+}
+
 /// Export current nodes/edges/viewport to a `CanvasDocument` (compatible with legacy `nf-*.json`).
 pub fn export_canvas_document(
     nodes: &HashMap<String, LoNodeState>,
@@ -1829,4 +2042,45 @@ mod tests {
         assert_eq!(matching_slash_commands("/lay").len(), 1);
     }
 
+    #[test]
+    fn parses_linked_search_depth_and_matches_full_text() {
+        assert_eq!(parse_search_linked_depth("3"), Ok(3));
+        assert_eq!(parse_search_linked_depth(" 1 "), Ok(1));
+        assert_eq!(parse_search_linked_depth("10"), Ok(10));
+        assert!(parse_search_linked_depth("0").is_err());
+        assert!(parse_search_linked_depth("11").is_err());
+        assert!(parse_search_linked_depth("abc").is_err());
+
+        let mut node = LoNodeState::new(
+            "http://127.0.0.1:8081/logistics-objects/shipment-pharma-001".into(),
+            CanvasPoint { x: 0.0, y: 0.0 },
+        );
+        node.type_short_cached = "Shipment".into();
+        node.rows.push(PropertyRow {
+            id: "r1".into(),
+            parent_iri: node.uri.clone(),
+            predicate_iri: "https://onerecord.iata.org/ns/cargo#goodsDescription".into(),
+            label: "goodsDescription".into(),
+            description: "Human readable description of cargo".into(),
+            value: "Cold-chain Pharma Vaccine".into(),
+            datatype_iri: "http://www.w3.org/2001/XMLSchema#string".into(),
+            indentation: 0,
+            array_index: 0,
+            is_editable: true,
+            is_external_lo: false,
+            is_embedded_obj: false,
+            is_url: false,
+            is_valid: true,
+            is_added: false,
+        });
+        node.raw_body_lower_cached = r#"{"specialhandling":"eli-battery"}"#.into();
+
+        // Matches property value, property label, multi-word across fields, server org, and raw JSON-LD
+        let (_, snip_val) = match_loaded_node_full_text(&node, "Airline NE:ONE", "vaccine").unwrap();
+        assert!(snip_val.contains("goodsDescription"));
+        assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "goodsDescription").is_some());
+        assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "airline pharma").is_some());
+        assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "eli-battery").is_some());
+        assert!(match_loaded_node_full_text(&node, "Airline NE:ONE", "nonexistent").is_none());
+    }
 }

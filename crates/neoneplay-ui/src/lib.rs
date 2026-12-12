@@ -30,10 +30,11 @@ use std::rc::Rc;
 use uuid::Uuid;
 
 use crate::state::{
-    CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState, LoNodeState, MenuTab,
-    SlashCommand, ToastMessage, WorkflowSubTab, compute_optimal_layout, fit_viewport_to_nodes,
-    parse_notification_timeout_secs, resolve_slash_command, sanitize_viewport, short_iri_name,
-    short_uri_tail,
+    CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState, LinkedSearchObject,
+    LoNodeState, MenuTab, SearchMatch, SlashCommand, ToastMessage, WorkflowSubTab,
+    compute_optimal_layout, fit_viewport_to_nodes, match_linked_object_full_text,
+    match_loaded_node_full_text, parse_notification_timeout_secs, parse_search_linked_depth,
+    resolve_slash_command, sanitize_viewport, short_iri_name, short_uri_tail,
 };
 use crate::text_input::SimpleTextInput;
 use crate::theme::{Theme, transition_200ms};
@@ -110,6 +111,7 @@ pub struct ModalForms {
     pub network_json_input: Entity<SimpleTextInput>,
     // UI Settings
     pub notification_timeout_input: Entity<SimpleTextInput>,
+    pub search_linked_depth_input: Entity<SimpleTextInput>,
 }
 
 /// Inline card property editor state (add new properties from ontology + edit existing values).
@@ -157,6 +159,12 @@ pub struct NeonePlayApp {
     pub card_editor: CardEditorState,
     pub hub: HubState,
     pub toasts: Vec<ToastMessage>,
+    /// Linked Logistics Objects discovered via background BFS crawling (for deep full-text search).
+    pub linked_search_cache: HashMap<String, LinkedSearchObject>,
+    pub linked_search_in_flight: bool,
+    pub linked_search_gen: u64,
+    pub linked_search_crawled_depth: u32,
+    pub search_results_dismissed: bool,
 }
 
 impl NeonePlayApp {
@@ -216,12 +224,20 @@ impl NeonePlayApp {
                         })
                         .detach();
                     });
+                } else if !raw.is_empty() {
+                    let _ = search_app_weak.update(cx, |app, cx| {
+                        let matches = app.collect_search_matches(&raw);
+                        if let Some(first) = matches.into_iter().next() {
+                            app.focus_or_spawn_search_result(first.uri, window, cx);
+                        }
+                    });
                 }
             }));
             inp
         });
         let proxy_default = config.proxy_url.clone().unwrap_or_default();
         let notif_timeout_default = config.notification_timeout_secs.max(1).to_string();
+        let search_depth_default = config.search_linked_depth.clamp(1, 10).to_string();
 
         let server_form = ServerForm {
             editing_id: None,
@@ -255,6 +271,17 @@ impl NeonePlayApp {
             }));
             inp
         });
+        let depth_app_weak = cx.weak_entity();
+        let search_linked_depth_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("3", false, cx).with_value(search_depth_default);
+            inp.on_submit = Some(Box::new(move |val, _, cx| {
+                let raw = val.to_string();
+                let _ = depth_app_weak.update(cx, |app, cx| {
+                    app.apply_search_linked_depth(&raw, false, cx);
+                });
+            }));
+            inp
+        });
 
         let first_server_id = config.servers.first().map(|s| s.id);
         let modal_forms = ModalForms {
@@ -279,6 +306,7 @@ impl NeonePlayApp {
             ver_desc: cx.new(|cx| SimpleTextInput::new("Verification description / anomaly note", false, cx)),
             network_json_input: cx.new(|cx| SimpleTextInput::new("Paste nf-*.json network payload to restore...", false, cx)),
             notification_timeout_input,
+            search_linked_depth_input,
         };
 
         let card_editor = CardEditorState {
@@ -294,7 +322,22 @@ impl NeonePlayApp {
             edit_row_value: cx.new(|cx| SimpleTextInput::new("New value...", false, cx)),
         };
 
-        cx.observe(&search_input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&search_input, |this, inp, cx| {
+            this.search_results_dismissed = false;
+            let raw = inp.read(cx).text().trim().to_string();
+            let is_text_query = !raw.is_empty() && !raw.starts_with('/') && !is_valid_http_url(&raw);
+            let target_depth = this.config.search_linked_depth.clamp(1, 10);
+            if is_text_query
+                && this.config.search_linked_objects
+                && !this.linked_search_in_flight
+                && this.linked_search_crawled_depth < target_depth
+                && !this.nodes.is_empty()
+            {
+                this.start_linked_search_crawl(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe(&modal_forms.create_lo_filter, |_, _, cx| cx.notify())
             .detach();
         cx.observe(&card_editor.add_prop_query, |_, _, cx| cx.notify())
@@ -335,6 +378,11 @@ impl NeonePlayApp {
             card_editor,
             hub: HubState::default(),
             toasts: Vec::new(),
+            linked_search_cache: HashMap::new(),
+            linked_search_in_flight: false,
+            linked_search_gen: 0,
+            linked_search_crawled_depth: 0,
+            search_results_dismissed: false,
         };
 
         // Restore last canvas if present
@@ -503,6 +551,396 @@ impl NeonePlayApp {
         }
     }
 
+    pub fn toggle_search_linked_objects(&mut self, cx: &mut Context<Self>) {
+        self.config.search_linked_objects = !self.config.search_linked_objects;
+        self.persist_config();
+        let depth = self.config.search_linked_depth.clamp(1, 10);
+        if self.config.search_linked_objects {
+            if !self.nodes.is_empty() && self.linked_search_crawled_depth < depth {
+                self.start_linked_search_crawl(cx);
+            }
+            self.show_toast(
+                format!("Linked-object search enabled (up to {depth} levels deep)"),
+                false,
+                cx,
+            );
+        } else {
+            self.linked_search_gen = self.linked_search_gen.wrapping_add(1);
+            self.linked_search_in_flight = false;
+            self.show_toast("Searching loaded canvas objects only", false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_search_linked_depth(
+        &mut self,
+        depth: u32,
+        sync_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = depth.clamp(1, 10);
+        self.config.search_linked_depth = clamped;
+        if sync_input {
+            self.modal_forms
+                .search_linked_depth_input
+                .update(cx, |inp, cx| inp.set_value(clamped.to_string(), cx));
+        }
+        self.persist_config();
+        if self.config.search_linked_objects
+            && !self.nodes.is_empty()
+            && self.linked_search_crawled_depth < clamped
+        {
+            self.start_linked_search_crawl(cx);
+        }
+        self.show_toast(
+            format!("Linked search depth set to {clamped} level(s)"),
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn apply_search_linked_depth(
+        &mut self,
+        raw: &str,
+        sync_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match parse_search_linked_depth(raw) {
+            Ok(depth) => self.set_search_linked_depth(depth, sync_input, cx),
+            Err(msg) => self.show_toast(msg, true, cx),
+        }
+    }
+
+    /// Background BFS crawl of linked Logistics Objects up to `config.search_linked_depth` hops
+    /// from all currently loaded canvas cards. Streams discovered objects into `linked_search_cache`
+    /// level-by-level with cycle prevention and bounded concurrency.
+    pub fn start_linked_search_crawl(&mut self, cx: &mut Context<Self>) {
+        if !self.config.search_linked_objects || self.nodes.is_empty() {
+            return;
+        }
+        let max_depth = self.config.search_linked_depth.clamp(1, 10);
+        self.linked_search_gen = self.linked_search_gen.wrapping_add(1);
+        let crawl_gen = self.linked_search_gen;
+        self.linked_search_in_flight = true;
+
+        let loaded_uris: std::collections::HashSet<String> = self.nodes.keys().cloned().collect();
+        let initial_frontier: Vec<(String, String, String, String)> = self
+            .nodes
+            .iter()
+            .flat_map(|(parent_uri, node)| {
+                node.links.iter().map(move |link| {
+                    (
+                        link.target_uri.clone(),
+                        parent_uri.clone(),
+                        link.label.clone(),
+                        link.predicate_iri.clone(),
+                    )
+                })
+            })
+            .collect();
+        let existing_cache = self.linked_search_cache.clone();
+        let client = self.client.clone();
+        let ontology = self.ontology.clone();
+
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            const MAX_CRAWL_NODES: usize = 120;
+            const BATCH_SIZE: usize = 6;
+
+            let mut visited = loaded_uris;
+            let mut cache = existing_cache;
+            let mut frontier = initial_frontier;
+            let mut crawled_count = 0usize;
+
+            for depth in 1..=max_depth {
+                if frontier.is_empty() || crawled_count >= MAX_CRAWL_NODES {
+                    break;
+                }
+
+                // Deduplicate current depth frontier against already-visited URIs
+                let mut level_targets: Vec<(String, String, String, String)> = Vec::new();
+                for item in frontier {
+                    if !is_valid_http_url(&item.0) || !visited.insert(item.0.clone()) {
+                        continue;
+                    }
+                    level_targets.push(item);
+                    crawled_count += 1;
+                    if crawled_count >= MAX_CRAWL_NODES {
+                        break;
+                    }
+                }
+
+                let mut next_frontier: Vec<(String, String, String, String)> = Vec::new();
+                let mut to_fetch: Vec<(String, String, String, String)> = Vec::new();
+
+                for (uri, parent_uri, edge_label, pred_iri) in level_targets {
+                    if let Some(cached) = cache.get_mut(&uri) {
+                        if depth < cached.depth {
+                            cached.depth = depth;
+                            cached.parent_uri = parent_uri;
+                            cached.edge_label = edge_label;
+                            cached.predicate_iri = pred_iri;
+                        }
+                        if depth < max_depth {
+                            for link in &cached.links {
+                                next_frontier.push((
+                                    link.target_uri.clone(),
+                                    uri.clone(),
+                                    link.label.clone(),
+                                    link.predicate_iri.clone(),
+                                ));
+                            }
+                        }
+                    } else {
+                        to_fetch.push((uri, parent_uri, edge_label, pred_iri));
+                    }
+                }
+
+                let mut newly_discovered: Vec<LinkedSearchObject> = Vec::new();
+                for chunk in to_fetch.chunks(BATCH_SIZE) {
+                    let futs = chunk.iter().cloned().map(|(uri, parent_uri, edge_label, pred_iri)| {
+                        let c = client.clone();
+                        let fetch_uri = uri.clone();
+                        async move {
+                            let res = runtime::spawn_io(async move {
+                                c.get_logistics_object(&fetch_uri, false, None).await
+                            })
+                            .await;
+                            (uri, parent_uri, edge_label, pred_iri, res)
+                        }
+                    });
+                    let batch_results = futures::future::join_all(futs).await;
+                    for (uri, parent_uri, edge_label, pred_iri, res) in batch_results {
+                        if let Ok(resp) = res {
+                            let (rows, links) = flatten_properties(&resp.body, &uri, &ontology);
+                            let type_short = resp
+                                .type_iri
+                                .as_deref()
+                                .map(short_iri_name)
+                                .unwrap_or_else(|| "LogisticsObject".to_string());
+                            let short_id = short_uri_tail(&uri);
+                            let host_fallback = url::Url::parse(&uri)
+                                .ok()
+                                .and_then(|u| u.host_str().map(ToString::to_string))
+                                .unwrap_or_else(|| "Unknown Server".into());
+                            let raw_body_lower = serde_json::to_string(&resp.body)
+                                .map(|s| s.to_lowercase())
+                                .unwrap_or_default();
+                            if depth < max_depth {
+                                for link in &links {
+                                    next_frontier.push((
+                                        link.target_uri.clone(),
+                                        uri.clone(),
+                                        link.label.clone(),
+                                        link.predicate_iri.clone(),
+                                    ));
+                                }
+                            }
+                            let obj = LinkedSearchObject {
+                                uri: uri.clone(),
+                                depth,
+                                parent_uri,
+                                edge_label,
+                                predicate_iri: pred_iri,
+                                type_short,
+                                short_id,
+                                host_fallback,
+                                rows,
+                                links,
+                                raw_body_lower,
+                            };
+                            cache.insert(uri, obj.clone());
+                            newly_discovered.push(obj);
+                        }
+                    }
+
+                    // Stream batch results live into UI state; abort early if superseded
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if app.linked_search_gen != crawl_gen || !app.config.search_linked_objects {
+                                return false;
+                            }
+                            for obj in newly_discovered.drain(..) {
+                                if !app.nodes.contains_key(&obj.uri) {
+                                    app.linked_search_cache.insert(obj.uri.clone(), obj);
+                                }
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        return;
+                    }
+                }
+
+                frontier = next_frontier;
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                if app.linked_search_gen == crawl_gen {
+                    app.linked_search_in_flight = false;
+                    app.linked_search_crawled_depth = max_depth;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Collect ranked full-text search matches across all loaded canvas objects, and (when enabled)
+    /// across crawled linked objects up to `config.search_linked_depth` hops away.
+    pub fn collect_search_matches(&self, query: &str) -> Vec<SearchMatch> {
+        let q = query.trim();
+        if q.is_empty() || q.starts_with('/') || is_valid_http_url(q) {
+            return Vec::new();
+        }
+        let mut results: Vec<SearchMatch> = Vec::new();
+
+        for node in self.nodes.values() {
+            let org_name = self
+                .find_server_for_uri(&node.uri)
+                .map(|s| s.org_name.as_str())
+                .unwrap_or(node.host_fallback_cached.as_str());
+            if let Some((rank, snippet)) = match_loaded_node_full_text(node, org_name, q) {
+                results.push(SearchMatch {
+                    uri: node.uri.clone(),
+                    type_short: node.type_short_name().to_string(),
+                    short_id: node.short_id().to_string(),
+                    depth: 0,
+                    snippet,
+                    rank,
+                });
+            }
+        }
+
+        if self.config.search_linked_objects {
+            let max_depth = self.config.search_linked_depth.clamp(1, 10);
+            for obj in self.linked_search_cache.values() {
+                if obj.depth > max_depth || self.nodes.contains_key(&obj.uri) {
+                    continue;
+                }
+                let org_name = self
+                    .find_server_for_uri(&obj.uri)
+                    .map(|s| s.org_name.as_str())
+                    .unwrap_or(obj.host_fallback.as_str());
+                if let Some((rank, snippet)) = match_linked_object_full_text(obj, org_name, q) {
+                    results.push(SearchMatch {
+                        uri: obj.uri.clone(),
+                        type_short: obj.type_short.clone(),
+                        short_id: obj.short_id.clone(),
+                        depth: obj.depth,
+                        snippet,
+                        rank,
+                    });
+                }
+            }
+        }
+
+        results.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| a.rank.cmp(&b.rank))
+                .then_with(|| a.type_short.cmp(&b.type_short))
+                .then_with(|| a.short_id.cmp(&b.short_id))
+        });
+        results
+    }
+
+    /// Center the viewport on a loaded card, bring it to front, and select it.
+    pub fn focus_node_in_viewport(
+        &mut self,
+        uri: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = self.nodes.get(uri) else {
+            return;
+        };
+        let is_adding = self.card_editor.adding_on_card.as_deref() == Some(uri);
+        let h = self
+            .measured_card_heights
+            .borrow()
+            .get(uri)
+            .copied()
+            .unwrap_or_else(|| node.estimated_card_height(is_adding));
+        let cx_world = node.position.x + CARD_WIDTH * 0.5;
+        let cy_world = node.position.y + h * 0.5;
+        let vp_sz = window.viewport_size();
+        let vw: f32 = vp_sz.width.into();
+        let vh: f32 = vp_sz.height.into();
+        let vp = sanitize_viewport(self.viewport);
+        self.viewport = sanitize_viewport(CanvasViewport {
+            x: vw * 0.5 - cx_world * vp.zoom,
+            y: (vh + HEADER_HEIGHT) * 0.5 - cy_world * vp.zoom,
+            zoom: vp.zoom,
+        });
+        self.bring_node_to_front(uri);
+        self.hub.selected_lo_uri = Some(uri.to_string());
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// Jump to a search result: if already loaded, focus it; if discovered via linked-object search,
+    /// materialize its connecting path onto the canvas with edges and focus the target card.
+    pub fn focus_or_spawn_search_result(
+        &mut self,
+        uri: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_results_dismissed = true;
+        if self.nodes.contains_key(&uri) {
+            self.focus_node_in_viewport(&uri, window, cx);
+            return;
+        }
+
+        // Reconstruct chain from loaded root -> ... -> target via linked_search_cache
+        let mut chain: Vec<(String, String, String, String)> = Vec::new();
+        let mut cursor = uri.clone();
+        let mut seen = std::collections::HashSet::new();
+        while !self.nodes.contains_key(&cursor) && seen.insert(cursor.clone()) {
+            let Some(cached) = self.linked_search_cache.get(&cursor).cloned() else {
+                break;
+            };
+            let parent = cached.parent_uri.clone();
+            chain.push((
+                parent.clone(),
+                cached.uri,
+                cached.edge_label,
+                cached.predicate_iri,
+            ));
+            cursor = parent;
+        }
+        chain.reverse();
+
+        if chain.is_empty() {
+            let pos = CanvasPoint {
+                x: (200.0 - self.viewport.x) / self.viewport.zoom,
+                y: (140.0 - self.viewport.y) / self.viewport.zoom,
+            };
+            self.add_and_fetch_lo(uri.clone(), pos, cx);
+        } else {
+            for (parent_uri, child_uri, edge_label, pred_iri) in chain {
+                self.spawn_single_link(
+                    &parent_uri,
+                    child_uri.clone(),
+                    edge_label,
+                    Some(pred_iri),
+                    cx,
+                );
+                self.linked_search_cache.remove(&child_uri);
+            }
+        }
+        self.focus_node_in_viewport(&uri, window, cx);
+        self.show_toast(
+            format!("Opened linked object '{}'", short_uri_tail(&uri)),
+            false,
+            cx,
+        );
+    }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.config.dark_mode = !self.config.dark_mode;
@@ -1135,6 +1573,8 @@ impl NeonePlayApp {
                     );
                     return;
                 }
+                app.linked_search_cache.remove(&uri);
+                app.linked_search_crawled_depth = 0;
                 app.invalidate_card_height(&uri);
                 if let Some(err_msg) = fetch_err_toast {
                     app.show_toast(err_msg, true, cx);
@@ -1866,6 +2306,10 @@ impl NeonePlayApp {
         self.hub.selected_lo_uri = None;
         self.card_editor.adding_on_card = None;
         self.card_editor.editing_row = None;
+        self.linked_search_cache.clear();
+        self.linked_search_crawled_depth = 0;
+        self.linked_search_in_flight = false;
+        self.linked_search_gen = self.linked_search_gen.wrapping_add(1);
         self.persist_config();
         self.show_toast("Canvas cleared", false, cx);
         cx.notify();

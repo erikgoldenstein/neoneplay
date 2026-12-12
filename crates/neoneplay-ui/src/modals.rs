@@ -1804,11 +1804,112 @@ impl NeonePlayApp {
         let theme = self.theme();
         let current_secs = self.config.notification_timeout_secs.max(1);
         const PRESET_TIMEOUTS: &[u64] = &[3, 5, 10, 15, 30];
+        let current_depth = self.config.search_linked_depth.clamp(
+            crate::state::MIN_SEARCH_LINKED_DEPTH,
+            crate::state::MAX_SEARCH_LINKED_DEPTH,
+        );
+        const PRESET_SEARCH_DEPTHS: &[u32] = &[1, 2, 3, 5, 8];
 
         div()
             .flex()
             .flex_col()
             .gap_4()
+            .child(
+                card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(section_header(
+                                theme,
+                                "Full-Text Search",
+                                "Searches all loaded canvas objects by default. Optionally traverse linked Logistics Objects up to a configurable hop depth.",
+                            ))
+                            .child(badge(
+                                format!(
+                                    "Depth: {current_depth} {}",
+                                    if current_depth == 1 { "level" } else { "levels" }
+                                ),
+                                BadgeVariant::Accent,
+                                theme,
+                            )),
+                    )
+                    .child(switch_row(
+                        "ui-search-linked-objects",
+                        "Search linked objects beyond canvas",
+                        self.config.search_linked_objects,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_search_linked_objects(cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .child(div().w(px(220.0)).child(field(
+                                theme,
+                                "Linked object traversal depth (levels)",
+                                self.modal_forms.search_linked_depth_input.clone(),
+                            )))
+                            .child(button(
+                                "save-search-depth-btn",
+                                "Apply",
+                                ButtonVariant::Outline,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let raw = this
+                                        .modal_forms
+                                        .search_linked_depth_input
+                                        .read(cx)
+                                        .text()
+                                        .to_string();
+                                    this.apply_search_linked_depth(&raw, true, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child("Presets:"),
+                            )
+                            .children(PRESET_SEARCH_DEPTHS.iter().copied().map(|depth| {
+                                let label =
+                                    if depth == neoneplay_storage::DEFAULT_SEARCH_LINKED_DEPTH {
+                                        format!("{depth} (Default)")
+                                    } else {
+                                        format!(
+                                            "{depth} {}",
+                                            if depth == 1 { "level" } else { "levels" }
+                                        )
+                                    };
+                                button(
+                                    gpui::ElementId::Name(
+                                        format!("search-depth-preset-{depth}").into(),
+                                    ),
+                                    label,
+                                    ButtonVariant::Chip {
+                                        active: current_depth == depth,
+                                    },
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_search_linked_depth(depth, true, cx);
+                                    }),
+                                )
+                            })),
+                    ),
+            )
             .child(
                 card(theme)
                     .child(

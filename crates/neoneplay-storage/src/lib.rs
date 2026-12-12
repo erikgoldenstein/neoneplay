@@ -20,6 +20,9 @@ pub enum StorageError {
 /// Default duration (in seconds) before notifications auto-dismiss when not hovered.
 pub const DEFAULT_NOTIFICATION_TIMEOUT_SECS: u64 = 10;
 
+/// Default traversal depth (hops) when full-text search inspects linked Logistics Objects.
+pub const DEFAULT_SEARCH_LINKED_DEPTH: u32 = 3;
+
 /// Complete persisted application configuration (survives restarts on native & web).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -28,6 +31,12 @@ pub struct AppConfig {
     /// Duration in seconds before notifications auto-dismiss when not hovered.
     #[serde(default = "default_notification_timeout_secs")]
     pub notification_timeout_secs: u64,
+    /// Whether top-bar full-text search also crawls linked Logistics Objects beyond loaded cards.
+    #[serde(default)]
+    pub search_linked_objects: bool,
+    /// Maximum hop depth when searching linked Logistics Objects (defaults to 3).
+    #[serde(default = "default_search_linked_depth")]
+    pub search_linked_depth: u32,
     /// Proxy base URL used by default for servers with `use_proxy = true`.
     #[serde(default = "default_proxy_url")]
     pub proxy_url: Option<String>,
@@ -47,6 +56,10 @@ pub struct AppConfig {
 
 fn default_notification_timeout_secs() -> u64 {
     DEFAULT_NOTIFICATION_TIMEOUT_SECS
+}
+
+fn default_search_linked_depth() -> u32 {
+    DEFAULT_SEARCH_LINKED_DEPTH
 }
 
 fn default_ontology_versions() -> Vec<OntologyVersion> {
@@ -71,6 +84,8 @@ impl Default for AppConfig {
         Self {
             dark_mode: false,
             notification_timeout_secs: DEFAULT_NOTIFICATION_TIMEOUT_SECS,
+            search_linked_objects: false,
+            search_linked_depth: DEFAULT_SEARCH_LINKED_DEPTH,
             proxy_url: default_proxy_url(),
             enabled_ontology_versions: default_ontology_versions(),
             custom_ontologies: Vec::new(),
@@ -250,8 +265,12 @@ mod tests {
     fn app_config_roundtrips_json() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.notification_timeout_secs, 10);
+        assert!(!cfg.search_linked_objects);
+        assert_eq!(cfg.search_linked_depth, 3);
         cfg.dark_mode = true;
         cfg.notification_timeout_secs = 25;
+        cfg.search_linked_objects = true;
+        cfg.search_linked_depth = 5;
         cfg.servers.push(ServerConfig::new(
             "Airline XYZ",
             "https://neone.airline.example",
@@ -261,11 +280,15 @@ mod tests {
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(decoded.dark_mode);
         assert_eq!(decoded.notification_timeout_secs, 25);
+        assert!(decoded.search_linked_objects);
+        assert_eq!(decoded.search_linked_depth, 5);
         assert_eq!(decoded.servers.len(), 1);
         assert!(decoded.servers[0].use_proxy);
 
-        // Legacy configs without notification_timeout_secs default to 10s
+        // Legacy configs without new fields fall back to defaults (10s timeout, linked search off, depth 3)
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.notification_timeout_secs, 10);
+        assert!(!legacy.search_linked_objects);
+        assert_eq!(legacy.search_linked_depth, 3);
     }
 }
