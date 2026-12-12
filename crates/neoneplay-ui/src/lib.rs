@@ -3,6 +3,7 @@ pub mod header;
 pub mod icons;
 pub mod modals;
 pub mod runtime;
+pub mod selectable_text;
 pub mod shadcn;
 pub mod state;
 pub mod text_input;
@@ -10,8 +11,8 @@ pub mod theme;
 
 use chrono::Utc;
 use gpui::{
-    AnimationExt, App, Context, Entity, FocusHandle, InteractiveElement, KeyDownEvent, ParentElement,
-    Render, ScrollHandle, Styled, Window, div, prelude::*, px, rgb,
+    AnimationExt, App, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Window, div, prelude::*, px, rgb,
 };
 use neoneplay_auth::{AuthCredentials, AuthMethod, SecretBundle, ServerConfig, TokenManager};
 use neoneplay_core::{
@@ -2182,6 +2183,70 @@ impl NeonePlayApp {
         self.remove_node_inner(uri, cx);
     }
 
+    /// Remove all currently selected cards (or the active focused card) from the canvas in one undoable step.
+    pub fn remove_selected_nodes(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut targets: Vec<String> = self
+            .hub
+            .selected_nodes
+            .iter()
+            .filter(|u| self.nodes.contains_key(*u))
+            .cloned()
+            .collect();
+        if targets.is_empty()
+            && let Some(ref focused) = self.hub.selected_lo_uri
+            && self.nodes.contains_key(focused)
+        {
+            targets.push(focused.clone());
+        }
+        if targets.is_empty() {
+            return false;
+        }
+        targets.sort();
+        let desc = if targets.len() == 1 {
+            format!("Remove '{}'", short_uri_tail(&targets[0]))
+        } else {
+            format!("Remove {} cards", targets.len())
+        };
+        self.record_undo_snapshot(desc);
+        let count = targets.len();
+        let single_name = if count == 1 {
+            Some(short_uri_tail(&targets[0]))
+        } else {
+            None
+        };
+        for uri in targets {
+            self.nodes.remove(&uri);
+            self.edges.retain(|e| e.source != uri && e.target != uri);
+            self.hub.selected_nodes.remove(&uri);
+            self.measured_card_heights.borrow_mut().remove(&uri);
+            if self.card_editor.adding_on_card.as_deref() == Some(uri.as_str()) {
+                self.card_editor.adding_on_card = None;
+            }
+            if self
+                .card_editor
+                .editing_row
+                .as_ref()
+                .map(|(u, _)| u.as_str())
+                == Some(uri.as_str())
+            {
+                self.card_editor.editing_row = None;
+            }
+            if self.hub.selected_lo_uri.as_deref() == Some(uri.as_str()) {
+                self.hub.selected_lo_uri = None;
+            }
+        }
+        self.linked_search_crawled_depth = 0;
+        self.persist_config();
+        let toast = if let Some(name) = single_name {
+            format!("Removed '{name}' from canvas")
+        } else {
+            format!("Removed {count} cards from canvas")
+        };
+        self.show_toast(toast, false, cx);
+        cx.notify();
+        true
+    }
+
     fn remove_node_inner(&mut self, uri: &str, cx: &mut Context<Self>) {
         self.nodes.remove(uri);
         self.edges.retain(|e| e.source != uri && e.target != uri);
@@ -3287,13 +3352,19 @@ impl NeonePlayApp {
                                                     } else {
                                                         theme.text_primary
                                                     })
-                                                    .child(item.text.clone()),
+                                                    .child(crate::selectable_text::selectable_text(
+                                                        format!("notif-hist-txt-{nid}"),
+                                                        item.text.clone(),
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.text_muted)
-                                                    .child(item.timestamp.clone()),
+                                                    .child(crate::selectable_text::selectable_text(
+                                                        format!("notif-hist-ts-{nid}"),
+                                                        item.timestamp.clone(),
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -3379,6 +3450,21 @@ impl Render for NeonePlayApp {
                     || this.search_input.read(cx).focus_handle.is_focused(window)
                     || this.card_editor.editing_row.is_some()
                     || this.card_editor.adding_on_card.is_some();
+                // Copy active selectable text anywhere (works even inside modals if no input is focused)
+                if primary
+                    && !mods.alt
+                    && !mods.shift
+                    && event.keystroke.key.eq_ignore_ascii_case("c")
+                    && !this.search_input.read(cx).focus_handle.is_focused(window)
+                    && this.card_editor.editing_row.is_none()
+                    && this.card_editor.adding_on_card.is_none()
+                    && let Some(sel) = crate::selectable_text::selected_text()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                    this.show_toast("Copied selection", false, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if primary && !mods.alt && !in_text_input {
                     if event.keystroke.key.eq_ignore_ascii_case("z") {
                         if mods.shift {
@@ -3395,7 +3481,19 @@ impl Render for NeonePlayApp {
                         return;
                     }
                 }
+                if !primary
+                    && !mods.alt
+                    && !in_text_input
+                    && matches!(event.keystroke.key.as_str(), "delete" | "backspace")
+                    && this.remove_selected_nodes(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" {
+                    if crate::selectable_text::clear_selection() {
+                        cx.notify();
+                    }
                     if this.notification_center_open {
                         this.close_notification_center(cx);
                         cx.stop_propagation();
@@ -3404,6 +3502,12 @@ impl Render for NeonePlayApp {
                         cx.stop_propagation();
                     } else if !this.search_results_dismissed {
                         this.search_results_dismissed = true;
+                        cx.notify();
+                    } else if !this.hub.selected_nodes.is_empty()
+                        || this.hub.selected_lo_uri.is_some()
+                    {
+                        this.hub.selected_nodes.clear();
+                        this.hub.selected_lo_uri = None;
                         cx.notify();
                     }
                 }
@@ -3503,7 +3607,12 @@ impl Render for NeonePlayApp {
                                                 theme.accent
                                             }),
                                     )
-                                    .child(div().flex_1().min_w_0().child(toast.text))
+                                    .child(div().flex_1().min_w_0().child(
+                                        crate::selectable_text::selectable_text(
+                                            format!("toast-txt-{tid}"),
+                                            toast.text,
+                                        ),
+                                    ))
                                     .child(
                                         div()
                                             .id(dismiss_id)

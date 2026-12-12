@@ -17,6 +17,7 @@ use neoneplay_ontology::XSD_NS;
 
 use crate::NeonePlayApp;
 use crate::icons::{Icon, icon_px, icon_rem};
+use crate::selectable_text::{clear_selection as clear_text_selection, selectable_text};
 use crate::state::{
     CARD_WIDTH, CardDragState, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState,
     MarqueeSelection, MenuTab, compute_edge_geometry, compute_floating_edge_anchors,
@@ -423,6 +424,7 @@ impl NeonePlayApp {
                         return;
                     }
                     this.root_focus_handle.focus(window, cx);
+                    clear_text_selection();
                     this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
                     this.search_results_dismissed = true;
                     let mx: f32 = event.position.x.into();
@@ -485,6 +487,7 @@ impl NeonePlayApp {
                         return;
                     }
                     this.root_focus_handle.focus(window, cx);
+                    clear_text_selection();
                     this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
                     let mx: f32 = event.position.x.into();
                     let my: f32 = event.position.y.into();
@@ -499,6 +502,7 @@ impl NeonePlayApp {
                         return;
                     }
                     this.root_focus_handle.focus(window, cx);
+                    clear_text_selection();
                     this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
                     let mx: f32 = event.position.x.into();
                     let my: f32 = event.position.y.into();
@@ -562,12 +566,14 @@ impl NeonePlayApp {
                     if let Some((sx, sy)) = this.pan_start_screen.take() {
                         let mx: f32 = event.position.x.into();
                         let my: f32 = event.position.y.into();
-                        if (mx - sx).abs() < 4.0
-                            && (my - sy).abs() < 4.0
-                            && !this.hub.selected_nodes.is_empty()
-                        {
-                            this.hub.selected_nodes.clear();
-                            changed = true;
+                        if (mx - sx).abs() < 4.0 && (my - sy).abs() < 4.0 {
+                            if !this.hub.selected_nodes.is_empty()
+                                || this.hub.selected_lo_uri.is_some()
+                            {
+                                this.hub.selected_nodes.clear();
+                                this.hub.selected_lo_uri = None;
+                                changed = true;
+                            }
                         }
                     }
                     if let Some(drag) = this.dragging_node.take() {
@@ -1264,16 +1270,28 @@ impl NeonePlayApp {
             .when(is_interacting, |el| el.shadow_sm())
             .when(!is_interacting, |el| el.shadow_md())
             .overflow_hidden()
-            // Never let clicks inside a card pan the canvas underneath
+            // Never let clicks inside a card pan the canvas underneath; clicking selects the card
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    this.root_focus_handle.focus(window, cx);
+                    clear_text_selection();
                     let moved_front = this.bring_node_to_front(&uri_card_focus);
-                    let changed_sel =
+                    let mut changed_sel =
                         this.hub.selected_lo_uri.as_deref() != Some(uri_card_focus.as_ref());
-                    if changed_sel {
-                        this.hub.selected_lo_uri = Some(uri_card_focus.to_string());
+                    this.hub.selected_lo_uri = Some(uri_card_focus.to_string());
+                    if event.modifiers.shift {
+                        if !this.hub.selected_nodes.remove(uri_card_focus.as_ref()) {
+                            this.hub.selected_nodes.insert(uri_card_focus.to_string());
+                        }
+                        changed_sel = true;
+                    } else if !(this.hub.selected_nodes.len() == 1
+                        && this.hub.selected_nodes.contains(uri_card_focus.as_ref()))
+                    {
+                        this.hub.selected_nodes.clear();
+                        this.hub.selected_nodes.insert(uri_card_focus.to_string());
+                        changed_sel = true;
                     }
                     if moved_front || changed_sel {
                         cx.notify();
@@ -1354,6 +1372,7 @@ impl NeonePlayApp {
                             } else {
                                 if !this.hub.selected_nodes.contains(uri_drag.as_ref()) {
                                     this.hub.selected_nodes.clear();
+                                    this.hub.selected_nodes.insert(uri_drag.to_string());
                                 }
                                 this.nodes
                                     .get(uri_drag.as_ref())
@@ -1895,7 +1914,10 @@ impl NeonePlayApp {
                                     .text_xs()
                                     .text_color(theme.danger_text)
                                     .whitespace_normal()
-                                    .child(err),
+                                    .child(selectable_text(
+                                        format!("card-err-{}", node.uri),
+                                        err,
+                                    )),
                             )
                         })
                         // Scrollable property rows (stops scroll propagation so wheel never zooms canvas!)
@@ -1989,7 +2011,10 @@ impl NeonePlayApp {
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(theme.success_text)
                                                         .truncate()
-                                                        .child(format!("{}:", ch.label)),
+                                                        .child(selectable_text(
+                                                            format!("st-lbl-{key}"),
+                                                            format!("{}:", ch.label),
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
@@ -1997,7 +2022,10 @@ impl NeonePlayApp {
                                                         .min_w_0()
                                                         .text_color(theme.text_primary)
                                                         .truncate()
-                                                        .child(display_val),
+                                                        .child(selectable_text(
+                                                            format!("st-val-{key}"),
+                                                            display_val,
+                                                        )),
                                                 ),
                                         )
                                         .child(
@@ -2361,7 +2389,10 @@ impl NeonePlayApp {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .truncate()
-                        .child(label_text),
+                        .child(selectable_text(
+                            format!("emb-lbl-{}", row.id),
+                            label_text,
+                        )),
                 )
                 .child(
                     div()
@@ -2372,7 +2403,10 @@ impl NeonePlayApp {
                         .bg(theme.pill_bg)
                         .text_color(theme.text_muted)
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(class_name),
+                        .child(selectable_text(
+                            format!("emb-cls-{}", row.id),
+                            class_name,
+                        )),
                 );
             return if let Some(seq) = pulse_seq {
                 let pulse_id =
@@ -2466,7 +2500,7 @@ impl NeonePlayApp {
             .justify_between()
             .gap_2()
             .text_xs()
-                    // Property label column
+                    // Property label column (selectable!)
                     .child(
                         div()
                             .w(r((118.0 - (row.indentation as f32 * 8.0)).clamp(76.0, 118.0)))
@@ -2478,7 +2512,10 @@ impl NeonePlayApp {
                                 theme.text_secondary
                             })
                             .truncate()
-                            .child(format!("{label_text}:")),
+                            .child(selectable_text(
+                                format!("lbl-{}", row.id),
+                                format!("{label_text}:"),
+                            )),
                     )
                     // Value / Inline Input / External Link column
                     .child(if editing_this_row {
@@ -2645,6 +2682,15 @@ impl NeonePlayApp {
                             )
                             .into_any_element()
                     } else {
+                        let rendered_val = if is_staged_delete {
+                            format!("{display_val} (delete)")
+                        } else if is_staged_change {
+                            format!("{display_val} (was {})", row.value)
+                        } else if let Some(hint) = row_diff_hint {
+                            format!("{display_val} ({hint})")
+                        } else {
+                            display_val
+                        };
                         let val_el = div()
                             .id(ElementId::Name(format!("val-{row_id_copy}").into()))
                             .flex_1()
@@ -2658,23 +2704,10 @@ impl NeonePlayApp {
                             .when(expansion == ExpansionState::Expanded, |el| {
                                 el.whitespace_normal()
                             })
-                            .when(!in_edit, |el| {
-                                el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_val.clone(),
-                                    ));
-                                    this.show_toast("Copied value to clipboard", false, cx);
-                                }))
-                            })
-                            .child(if is_staged_delete {
-                                format!("{display_val} (delete)")
-                            } else if is_staged_change {
-                                format!("{display_val} (was {})", row.value)
-                            } else if let Some(hint) = row_diff_hint {
-                                format!("{display_val} ({hint})")
-                            } else {
-                                display_val
-                            });
+                            .child(selectable_text(
+                                format!("val-{row_id_copy}"),
+                                rendered_val,
+                            ));
                         val_el.into_any_element()
                     })
                     // Inline Edit / Delete / Undo buttons when in Edit mode

@@ -6,6 +6,8 @@ use neoneplay_auth::AuthMethod;
 use neoneplay_core::{CanvasDocument, FieldDiffKind, RequestStatus};
 use neoneplay_ontology::OntologyVersion;
 
+use crate::icons::{Icon, icon_px};
+use crate::selectable_text::selectable_text;
 use crate::shadcn::{
     BadgeVariant, ButtonVariant, badge, button, card, empty_state, field, muted_box,
     section_header, separator, switch_row, tab_trigger, tabs_list,
@@ -370,7 +372,10 @@ impl NeonePlayApp {
                                                                     .font_weight(
                                                                         gpui::FontWeight::SEMIBOLD,
                                                                     )
-                                                                    .child(srv.org_name.clone()),
+                                                                    .child(selectable_text(
+                                                                        format!("srv-org-{sid}"),
+                                                                        srv.org_name.clone(),
+                                                                    )),
                                                             )
                                                             .child(badge(
                                                                 auth_label,
@@ -391,7 +396,10 @@ impl NeonePlayApp {
                                                         div()
                                                             .text_xs()
                                                             .text_color(theme.text_muted)
-                                                            .child(srv.base_url.clone()),
+                                                            .child(selectable_text(
+                                                                format!("srv-url-{sid}"),
+                                                                srv.base_url.clone(),
+                                                            )),
                                                     ),
                                             ),
                                     )
@@ -1086,45 +1094,50 @@ impl NeonePlayApp {
                                                         ),
                                                 ),
                                         )
-                                        .children(entry.diffs.into_iter().take(6).map(|d| {
-                                            let (sym, variant, detail) = match d.kind {
-                                                FieldDiffKind::Added => (
-                                                    "+",
-                                                    BadgeVariant::Success,
-                                                    format!(
-                                                        "{} = {}",
-                                                        d.label,
-                                                        d.new_value.unwrap_or_default()
+                                        .children(entry.diffs.into_iter().take(6).enumerate().map(
+                                            |(di, d)| {
+                                                let (sym, variant, detail) = match d.kind {
+                                                    FieldDiffKind::Added => (
+                                                        "+",
+                                                        BadgeVariant::Success,
+                                                        format!(
+                                                            "{} = {}",
+                                                            d.label,
+                                                            d.new_value.unwrap_or_default()
+                                                        ),
                                                     ),
-                                                ),
-                                                FieldDiffKind::Modified => (
-                                                    "~",
-                                                    BadgeVariant::Warning,
-                                                    format!(
-                                                        "{}: {} → {}",
-                                                        d.label,
-                                                        d.old_value.unwrap_or_default(),
-                                                        d.new_value.unwrap_or_default()
+                                                    FieldDiffKind::Modified => (
+                                                        "~",
+                                                        BadgeVariant::Warning,
+                                                        format!(
+                                                            "{}: {} → {}",
+                                                            d.label,
+                                                            d.old_value.unwrap_or_default(),
+                                                            d.new_value.unwrap_or_default()
+                                                        ),
                                                     ),
-                                                ),
-                                                FieldDiffKind::Removed => (
-                                                    "-",
-                                                    BadgeVariant::Destructive,
-                                                    format!(
-                                                        "{} (was {})",
-                                                        d.label,
-                                                        d.old_value.unwrap_or_default()
+                                                    FieldDiffKind::Removed => (
+                                                        "-",
+                                                        BadgeVariant::Destructive,
+                                                        format!(
+                                                            "{} (was {})",
+                                                            d.label,
+                                                            d.old_value.unwrap_or_default()
+                                                        ),
                                                     ),
-                                                ),
-                                            };
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .text_xs()
-                                                .child(badge(sym, variant, theme))
-                                                .child(detail)
-                                        }))
+                                                };
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .child(badge(sym, variant, theme))
+                                                    .child(selectable_text(
+                                                        format!("hist-diff-{}-{di}", entry.id),
+                                                        detail,
+                                                    ))
+                                            },
+                                        ))
                                 })),
                         )
                         .when(selected_only && !snapshots.is_empty(), |el| {
@@ -1377,7 +1390,10 @@ impl NeonePlayApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.text_muted)
-                                                    .child(ar.uri.clone()),
+                                                    .child(selectable_text(
+                                                        format!("ar-uri-{}", ar.uri),
+                                                        ar.uri.clone(),
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -1559,19 +1575,41 @@ impl NeonePlayApp {
                             .gap_2()
                             .children(OntologyVersion::ALL.into_iter().map(|ver| {
                                 let enabled = self.config.enabled_ontology_versions.contains(&ver);
-                                button(
-                                    gpui::ElementId::Name(format!("ont-{}", ver.id()).into()),
-                                    if enabled {
-                                        format!("✓ {}", ver.label())
+                                div()
+                                    .id(gpui::ElementId::Name(format!("ont-{}", ver.id()).into()))
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .bg(if enabled {
+                                        theme.accent_soft
                                     } else {
-                                        ver.label().to_string()
-                                    },
-                                    ButtonVariant::Chip { active: enabled },
-                                    theme,
-                                    cx.listener(move |this, _, _, cx| {
+                                        theme.pill_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if enabled {
+                                        theme.accent_border
+                                    } else {
+                                        theme.card_border
+                                    })
+                                    .hover(|s| s.bg(theme.accent_soft))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if enabled {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_ontology_version(ver, cx);
-                                    }),
-                                )
+                                    }))
+                                    .when(enabled, |el| {
+                                        el.child(icon_px(Icon::Check, 12.0, theme.accent_text))
+                                    })
+                                    .child(ver.label().to_string())
                             })),
                     ),
             )
