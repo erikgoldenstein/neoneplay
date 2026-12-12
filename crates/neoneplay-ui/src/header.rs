@@ -11,9 +11,11 @@ use crate::theme::{lerp_rgba, transition_smooth_240ms};
 impl NeonePlayApp {
     /// Top floating Header bar with brand pill, URI search/add bar, smooth Live Watch switch,
     /// and cleanly ranked action buttons (Refactoring UI Law 8: single primary `+` CTA).
-    pub fn render_header(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let search_text = self.search_input.read(cx).text().to_string();
+        let search_input_ref = self.search_input.read(cx);
+        let search_text = search_input_ref.text().to_string();
+        let search_focused = search_input_ref.focus_handle.is_focused(window);
         let is_uri = is_valid_http_url(search_text.trim());
         let selected_count = self.hub.selected_nodes.len();
         let ont_count = self.ontology.active_sources.len();
@@ -102,15 +104,23 @@ impl NeonePlayApp {
                     .rounded_full()
                     .bg(theme.input_bg)
                     .border_1()
-                    .border_color(if self.add_node_mode {
+                    .border_color(if self.add_node_mode || search_focused {
                         theme.accent
                     } else {
-                        theme.card_border
+                        theme.input_border
                     })
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .child(self.search_input.clone()),
+                    )
                     .when(is_uri, |el| {
                         let uri = search_text.trim().to_string();
                         el.child(

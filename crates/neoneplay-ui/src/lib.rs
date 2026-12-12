@@ -172,7 +172,9 @@ impl NeonePlayApp {
 
         let client = OneRecordClient::new(token_mgr);
 
-        let search_input = cx.new(|cx| SimpleTextInput::new("Search or paste ONE Record URI...", false, cx));
+        let search_input = cx.new(|cx| {
+            SimpleTextInput::new("Search or paste ONE Record URI...", false, cx).borderless()
+        });
         let proxy_default = config.proxy_url.clone().unwrap_or_default();
 
         let server_form = ServerForm {

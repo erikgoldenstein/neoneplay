@@ -29,6 +29,7 @@ pub struct SimpleTextInput {
     pub value: String,
     pub placeholder: SharedString,
     pub masked: bool,
+    pub borderless: bool,
     pub focus_handle: FocusHandle,
     pub on_submit: Option<InputCallback>,
     pub on_change: Option<InputCallback>,
@@ -51,6 +52,7 @@ impl SimpleTextInput {
             value: String::new(),
             placeholder: placeholder.into(),
             masked,
+            borderless: false,
             focus_handle: cx.focus_handle(),
             on_submit: None,
             on_change: None,
@@ -62,6 +64,11 @@ impl SimpleTextInput {
             last_bounds: None,
             scroll_offset_x: px(0.0),
         }
+    }
+
+    pub fn borderless(mut self) -> Self {
+        self.borderless = true;
+        self
     }
 
     pub fn with_value(mut self, val: impl Into<String>) -> Self {
@@ -989,15 +996,20 @@ impl Render for SimpleTextInput {
             )
             .w_full()
             .min_w_0()
-            .px_2p5()
-            .py_1p5()
-            .rounded_lg()
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(if is_focused {
-                theme.accent
-            } else {
-                theme.input_border
+            .when(self.borderless, |el| {
+                el.h_full().px_1().flex().items_center()
+            })
+            .when(!self.borderless, |el| {
+                el.px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(if is_focused {
+                        theme.accent
+                    } else {
+                        theme.input_border
+                    })
             })
             .cursor_text()
             .overflow_hidden()
