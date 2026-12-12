@@ -23,3 +23,4 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen.workspace = true
 console_error_panic_hook.workspace = true
+log = "0.4"

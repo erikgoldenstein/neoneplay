@@ -4,6 +4,7 @@
 
 # Trunk / WebAssembly
 /dist/
+crates/neoneplay-app/dist/
 crates/neoneplay-web/dist/
 
 # Nix

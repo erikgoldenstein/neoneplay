@@ -1807,8 +1807,29 @@ impl Render for NeonePlayApp {
     }
 }
 
+fn register_bundled_fonts(cx: &mut App) {
+    let fonts = vec![
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf").as_slice(),
+        ),
+        std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf").as_slice(),
+        ),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        tracing::error!("failed to register bundled IBM Plex Sans fonts: {err:#}");
+    }
+}
+
 /// Entry helper used by both native desktop and WASM web binaries.
 pub fn open_main_window(cx: &mut App) {
+    register_bundled_fonts(cx);
     let bounds = gpui::Bounds::centered(None, gpui::size(px(1400.0), px(900.0)), cx);
     cx.open_window(
         gpui::WindowOptions {

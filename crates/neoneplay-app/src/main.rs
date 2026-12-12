@@ -25,5 +25,7 @@ fn main() {
 pub fn start() {
     console_error_panic_hook::set_once();
     gpui_platform::web_init();
+    // Avoid flooding browser DevTools with tens of thousands of naga/wgpu debug lines.
+    log::set_max_level(log::LevelFilter::Info);
     launch();
 }
