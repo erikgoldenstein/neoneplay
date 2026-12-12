@@ -364,7 +364,23 @@ impl NeonePlayApp {
                                         .text_xs()
                                         .text_color(theme.text_muted)
                                         .child("Slash Commands")
-                                        .child("↑↓ navigate · Tab complete · Enter ↵"),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(icon_px(
+                                                    Icon::ArrowUpDown,
+                                                    11.0,
+                                                    theme.text_muted,
+                                                ))
+                                                .child("Navigate · Tab · Enter")
+                                                .child(icon_px(
+                                                    Icon::CornerDownLeft,
+                                                    11.0,
+                                                    theme.text_muted,
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -465,14 +481,14 @@ impl NeonePlayApp {
                                                                             .border_color(
                                                                                 theme.accent_border,
                                                                             )
-                                                                            .text_xs()
-                                                                            .font_weight(
-                                                                                gpui::FontWeight::SEMIBOLD,
-                                                                            )
-                                                                            .text_color(
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .child(icon_px(
+                                                                                Icon::CornerDownLeft,
+                                                                                12.0,
                                                                                 theme.accent_text,
-                                                                            )
-                                                                            .child("↵"),
+                                                                            )),
                                                                     )
                                                                 }),
                                                         )
@@ -558,9 +574,22 @@ impl NeonePlayApp {
                                                     .when(!search_matches.is_empty(), |h| {
                                                         h.child(
                                                             div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
                                                                 .text_xs()
                                                                 .text_color(theme.text_muted)
-                                                                .child("↑↓ navigate · Enter ↵ open"),
+                                                                .child(icon_px(
+                                                                    Icon::ArrowUpDown,
+                                                                    11.0,
+                                                                    theme.text_muted,
+                                                                ))
+                                                                .child("Navigate · Enter")
+                                                                .child(icon_px(
+                                                                    Icon::CornerDownLeft,
+                                                                    11.0,
+                                                                    theme.text_muted,
+                                                                )),
                                                         )
                                                     })
                                                     .child(
@@ -811,10 +840,14 @@ impl NeonePlayApp {
                                                                                             .bg(theme.card_bg)
                                                                                             .border_1()
                                                                                             .border_color(theme.accent_border)
-                                                                                            .text_xs()
-                                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                            .text_color(theme.accent_text)
-                                                                                            .child("↵"),
+                                                                                            .flex()
+                                                                                            .items_center()
+                                                                                            .justify_center()
+                                                                                            .child(icon_px(
+                                                                                                Icon::CornerDownLeft,
+                                                                                                12.0,
+                                                                                                theme.accent_text,
+                                                                                            )),
                                                                                     )
                                                                                 },
                                                                             ),
