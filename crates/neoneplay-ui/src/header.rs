@@ -140,6 +140,23 @@ impl NeonePlayApp {
                             .items_center()
                             .child(self.search_input.clone()),
                     )
+                    // Subtle keyboard shortcut hint when search bar is empty & unfocused
+                    .when(search_text.is_empty() && !search_focused, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(theme.pill_bg)
+                                .border_1()
+                                .border_color(theme.card_border)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child("Ctrl+K"),
+                        )
+                    })
                     // 1-click toggle for deep linked-object search when performing full-text search
                     .when(is_text_search, |el| {
                         el.child(
@@ -340,40 +357,93 @@ impl NeonePlayApp {
                                         .text_xs()
                                         .text_color(theme.text_muted)
                                         .child("Slash Commands")
-                                        .child("Tab to complete · Enter to run"),
+                                        .child("↑↓ navigate · Tab complete · Enter ↵"),
                                 )
-                                .children(cmd_matches.into_iter().map(|def| {
-                                    let cmd_name = def.name;
-                                    div()
-                                        .id(gpui::ElementId::Name(
-                                            format!("slash-cmd-{cmd_name}").into(),
-                                        ))
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .hover(|s| s.bg(theme.pill_bg))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.execute_slash_command(cmd_name, true, window, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_text)
-                                                .child(cmd_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.text_muted)
-                                                .child(def.description),
-                                        )
-                                })),
+                                .children({
+                                    let active_cmd_idx = self
+                                        .search_selected_idx
+                                        .min(cmd_matches.len().saturating_sub(1));
+                                    cmd_matches.into_iter().enumerate().map(|(idx, def)| {
+                                        let cmd_name = def.name;
+                                        let is_active = idx == active_cmd_idx;
+                                        div()
+                                            .id(gpui::ElementId::Name(
+                                                format!("slash-cmd-{cmd_name}").into(),
+                                            ))
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .bg(if is_active {
+                                                theme.accent_soft
+                                            } else {
+                                                gpui::rgba(0x00000000)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                theme.accent_border
+                                            } else {
+                                                gpui::rgba(0x00000000)
+                                            })
+                                            .hover(|s| s.bg(theme.accent_soft))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                                                if hovered && this.search_selected_idx != idx {
+                                                    this.search_selected_idx = idx;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.execute_slash_command(
+                                                    cmd_name, true, window, cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.accent_text)
+                                                    .child(cmd_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if is_active {
+                                                                theme.text_primary
+                                                            } else {
+                                                                theme.text_muted
+                                                            })
+                                                            .child(def.description),
+                                                    )
+                                                    .when(is_active, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(theme.card_bg)
+                                                                .border_1()
+                                                                .border_color(theme.accent_border)
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(theme.accent_text)
+                                                                .child("↵"),
+                                                        )
+                                                    }),
+                                            )
+                                    })
+                                    .collect::<Vec<_>>()
+                                }),
                         )
                     })
                     // Floating Full-Text Search Results dropdown (loaded objects + optional linked objects)
@@ -454,7 +524,7 @@ impl NeonePlayApp {
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(theme.text_muted)
-                                                                .child("Enter ↵ to open first"),
+                                                                .child("↑↓ navigate · Enter ↵ open"),
                                                         )
                                                     })
                                                     .child(
@@ -546,118 +616,188 @@ impl NeonePlayApp {
                                                         ),
                                                 )
                                             })
-                                            .children(search_matches.into_iter().take(25).map(
-                                                |m| {
-                                                    let target_uri = m.uri.clone();
-                                                    let matched_row_id = m.matched_row_id.clone();
-                                                    let search_query = trimmed_search.to_string();
-                                                    let is_linked = m.depth > 0;
-                                                    div()
-                                                        .id(gpui::ElementId::Name(
-                                                            format!("sr-{}", m.uri).into(),
-                                                        ))
-                                                        .cursor_pointer()
-                                                        .px_3()
-                                                        .py_2()
-                                                        .rounded_lg()
-                                                        .hover(|s| s.bg(theme.pill_bg))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.focus_or_spawn_search_result(
-                                                                    target_uri.clone(),
-                                                                    matched_row_id.clone(),
-                                                                    search_query.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .gap_1p5()
-                                                                        .min_w_0()
-                                                                        .child(
-                                                                            div()
-                                                                                .px_1p5()
-                                                                                .py_0p5()
-                                                                                .rounded_md()
-                                                                                .bg(theme.pill_bg)
-                                                                                .border_1()
-                                                                                .border_color(
-                                                                                    theme.card_border,
-                                                                                )
-                                                                                .text_xs()
-                                                                                .font_weight(
-                                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                                )
-                                                                                .text_color(
-                                                                                    theme.text_primary,
-                                                                                )
-                                                                                .child(m.type_short),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .font_weight(
-                                                                                    gpui::FontWeight::MEDIUM,
-                                                                                )
-                                                                                .text_color(
-                                                                                    theme.text_secondary,
-                                                                                )
-                                                                                .truncate()
-                                                                                .child(m.short_id),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_shrink_0()
-                                                                        .px_1p5()
-                                                                        .py_0p5()
-                                                                        .rounded_md()
-                                                                        .bg(if is_linked {
-                                                                            theme.accent_soft
-                                                                        } else {
-                                                                            theme.success_soft
-                                                                        })
-                                                                        .text_xs()
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(if is_linked {
-                                                                            theme.accent_text
-                                                                        } else {
-                                                                            theme.success_text
-                                                                        })
-                                                                        .child(if is_linked {
-                                                                            format!(
-                                                                                "Linked · L{}",
-                                                                                m.depth
+                                            .children({
+                                                let visible_count = search_matches.len().min(25);
+                                                let active_sr_idx = self
+                                                    .search_selected_idx
+                                                    .min(visible_count.saturating_sub(1));
+                                                search_matches.into_iter().take(25).enumerate().map(
+                                                    |(idx, m)| {
+                                                        let target_uri = m.uri.clone();
+                                                        let matched_row_id =
+                                                            m.matched_row_id.clone();
+                                                        let search_query =
+                                                            trimmed_search.to_string();
+                                                        let is_linked = m.depth > 0;
+                                                        let is_active = idx == active_sr_idx;
+                                                        div()
+                                                            .id(gpui::ElementId::Name(
+                                                                format!("sr-{}", m.uri).into(),
+                                                            ))
+                                                            .cursor_pointer()
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_lg()
+                                                            .bg(if is_active {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                gpui::rgba(0x00000000)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if is_active {
+                                                                theme.accent_border
+                                                            } else {
+                                                                gpui::rgba(0x00000000)
+                                                            })
+                                                            .hover(|s| s.bg(theme.accent_soft))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .on_hover(cx.listener(
+                                                                move |this, &hovered, _, cx| {
+                                                                    if hovered
+                                                                        && this.search_selected_idx
+                                                                            != idx
+                                                                    {
+                                                                        this.search_selected_idx =
+                                                                            idx;
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.focus_or_spawn_search_result(
+                                                                        target_uri.clone(),
+                                                                        matched_row_id.clone(),
+                                                                        search_query.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap_1p5()
+                                                                            .min_w_0()
+                                                                            .child(
+                                                                                div()
+                                                                                    .px_1p5()
+                                                                                    .py_0p5()
+                                                                                    .rounded_md()
+                                                                                    .bg(theme.pill_bg)
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        theme.card_border,
+                                                                                    )
+                                                                                    .text_xs()
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        theme.text_primary,
+                                                                                    )
+                                                                                    .child(
+                                                                                        m.type_short,
+                                                                                    ),
                                                                             )
-                                                                        } else {
-                                                                            "Loaded".to_string()
-                                                                        }),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(theme.text_muted)
-                                                                .truncate()
-                                                                .child(m.snippet),
-                                                        )
-                                                },
-                                            )),
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::MEDIUM,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        if is_active {
+                                                                                            theme.text_primary
+                                                                                        } else {
+                                                                                            theme.text_secondary
+                                                                                        },
+                                                                                    )
+                                                                                    .truncate()
+                                                                                    .child(
+                                                                                        m.short_id,
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap_1p5()
+                                                                            .flex_shrink_0()
+                                                                            .child(
+                                                                                div()
+                                                                                    .px_1p5()
+                                                                                    .py_0p5()
+                                                                                    .rounded_md()
+                                                                                    .bg(if is_linked {
+                                                                                        theme.accent_soft
+                                                                                    } else {
+                                                                                        theme.success_soft
+                                                                                    })
+                                                                                    .text_xs()
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::MEDIUM,
+                                                                                    )
+                                                                                    .text_color(if is_linked {
+                                                                                        theme.accent_text
+                                                                                    } else {
+                                                                                        theme.success_text
+                                                                                    })
+                                                                                    .child(if is_linked {
+                                                                                        format!(
+                                                                                            "Linked · L{}",
+                                                                                            m.depth
+                                                                                        )
+                                                                                    } else {
+                                                                                        "Loaded"
+                                                                                            .to_string()
+                                                                                    }),
+                                                                            )
+                                                                            .when(
+                                                                                is_active,
+                                                                                |el| {
+                                                                                    el.child(
+                                                                                        div()
+                                                                                            .px_1p5()
+                                                                                            .py_0p5()
+                                                                                            .rounded_sm()
+                                                                                            .bg(theme.card_bg)
+                                                                                            .border_1()
+                                                                                            .border_color(theme.accent_border)
+                                                                                            .text_xs()
+                                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                                            .text_color(theme.accent_text)
+                                                                                            .child("↵"),
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(if is_active {
+                                                                        theme.text_secondary
+                                                                    } else {
+                                                                        theme.text_muted
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(m.snippet),
+                                                            )
+                                                    },
+                                                )
+                                                .collect::<Vec<_>>()
+                                            }),
                                     ),
                             )
                         },

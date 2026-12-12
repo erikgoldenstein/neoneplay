@@ -2058,5 +2058,64 @@ impl NeonePlayApp {
                             })),
                     ),
             )
+            .child(
+                card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(section_header(
+                                theme,
+                                "Canvas Drag Behavior",
+                                "Choose what left-dragging on empty canvas does. Right/middle-drag always pans, and dragging any selected card moves all selected cards together.",
+                            ))
+                            .child(badge(
+                                match self.config.canvas_drag_mode {
+                                    neoneplay_storage::CanvasDragMode::PanDefaultShiftSelect => {
+                                        "Pan · Shift+Drag Select".to_string()
+                                    }
+                                    neoneplay_storage::CanvasDragMode::SelectDefault => {
+                                        "Drag Select".to_string()
+                                    }
+                                },
+                                BadgeVariant::Accent,
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .children([
+                                (
+                                    neoneplay_storage::CanvasDragMode::PanDefaultShiftSelect,
+                                    "Pan on drag · Shift+drag to select (Default)",
+                                ),
+                                (
+                                    neoneplay_storage::CanvasDragMode::SelectDefault,
+                                    "Select multiple cards on drag",
+                                ),
+                            ]
+                            .into_iter()
+                            .map(|(mode, label)| {
+                                let active = self.config.canvas_drag_mode == mode;
+                                button(
+                                    gpui::ElementId::Name(
+                                        format!("canvas-drag-mode-{mode:?}").into(),
+                                    ),
+                                    label,
+                                    ButtonVariant::Chip { active },
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_canvas_drag_mode(mode, cx);
+                                    }),
+                                )
+                            })),
+                    ),
+            )
     }
 }

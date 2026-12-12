@@ -21,6 +21,8 @@ pub fn set_input_dark_mode(dark: bool) {
 type InputCallback = Box<dyn Fn(&str, &mut Window, &mut Context<SimpleTextInput>) + 'static>;
 type TabCompleteCallback =
     Box<dyn Fn(&str, &mut Window, &mut Context<SimpleTextInput>) -> Option<String> + 'static>;
+type ArrowNavCallback =
+    Box<dyn Fn(&str, i32, &mut Window, &mut Context<SimpleTextInput>) -> bool + 'static>;
 
 /// Full-featured cross-platform (native + WASM) single-line GPUI text input:
 /// - Click to position caret, drag to select, Shift+click to extend, double-click word, triple-click all
@@ -36,6 +38,7 @@ pub struct SimpleTextInput {
     pub on_submit: Option<InputCallback>,
     pub on_change: Option<InputCallback>,
     pub on_tab: Option<TabCompleteCallback>,
+    pub on_arrow_nav: Option<ArrowNavCallback>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -60,6 +63,7 @@ impl SimpleTextInput {
             on_submit: None,
             on_change: None,
             on_tab: None,
+            on_arrow_nav: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -94,6 +98,11 @@ impl SimpleTextInput {
 
     pub fn text(&self) -> &str {
         &self.value
+    }
+
+    pub fn select_all_and_notify(&mut self, cx: &mut Context<Self>) {
+        self.select_all();
+        cx.notify();
     }
 
     /// Cursor head byte offset within `self.value`.
@@ -427,6 +436,19 @@ impl SimpleTextInput {
                 }
                 cx.stop_propagation();
                 cx.notify();
+            }
+            "up" | "down" => {
+                if !mods.control && !mods.platform && !mods.alt {
+                    let delta = if key == "up" { -1 } else { 1 };
+                    let val = self.value.clone();
+                    if let Some(cb) = self.on_arrow_nav.take() {
+                        let handled = cb(&val, delta, window, cx);
+                        self.on_arrow_nav = Some(cb);
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    }
+                }
             }
             "home" => {
                 if mods.shift {

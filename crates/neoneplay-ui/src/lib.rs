@@ -10,8 +10,8 @@ pub mod theme;
 
 use chrono::Utc;
 use gpui::{
-    AnimationExt, App, Context, Entity, InteractiveElement, ParentElement, Render, Styled, Window,
-    div, prelude::*, px, rgb,
+    AnimationExt, App, Context, Entity, FocusHandle, InteractiveElement, KeyDownEvent, ParentElement,
+    Render, Styled, Window, div, prelude::*, px, rgb,
 };
 use neoneplay_auth::{AuthCredentials, AuthMethod, SecretBundle, ServerConfig, TokenManager};
 use neoneplay_core::{
@@ -23,17 +23,18 @@ use neoneplay_core::{
     jsonld::{expand_iri, is_valid_http_url},
 };
 use neoneplay_ontology::{CustomOntologySource, OntologyRegistry, OntologyVersion, XSD_NS};
-use neoneplay_storage::{AppConfig, ThemeMode};
+use neoneplay_storage::{AppConfig, CanvasDragMode, ThemeMode};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use uuid::Uuid;
 
 use crate::state::{
-    CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState, LinkedSearchObject,
-    LoNodeState, MenuTab, NotificationEntry, PendingSearchFocus, SearchLineHighlight, SearchMatch,
-    SlashCommand, ToastMessage, WorkflowSubTab, compute_focus_viewport, compute_optimal_layout,
-    fit_viewport_to_nodes, match_linked_object_full_text, match_loaded_node_full_text,
+    CARD_WIDTH, CardDragState, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState,
+    LinkedSearchObject, LoNodeState, MarqueeSelection, MenuTab, NotificationEntry,
+    PendingSearchFocus, SearchLineHighlight, SearchMatch, SlashCommand, ToastMessage,
+    WorkflowSubTab, compute_focus_viewport, compute_optimal_layout, fit_viewport_to_nodes,
+    match_linked_object_full_text, match_loaded_node_full_text, matching_slash_commands,
     parse_notification_timeout_secs, parse_search_linked_depth, resolve_slash_command,
     sanitize_viewport, short_iri_name, short_uri_tail, tab_complete_slash_command,
 };
@@ -133,13 +134,16 @@ pub struct NeonePlayApp {
     pub config: AppConfig,
     pub ontology: OntologyRegistry,
     pub client: OneRecordClient,
+    pub root_focus_handle: FocusHandle,
     pub search_input: Entity<SimpleTextInput>,
     pub add_node_mode: bool,
     pub nodes: HashMap<String, LoNodeState>,
     pub edges: Vec<CanvasEdge>,
     pub viewport: CanvasViewport,
-    pub dragging_node: Option<(String, f32, f32)>,
+    pub dragging_node: Option<CardDragState>,
+    pub marquee_selection: Option<MarqueeSelection>,
     pub panning_canvas: Option<(f32, f32)>,
+    pub pan_start_screen: Option<(f32, f32)>,
     /// Actual world-space card heights measured during GPUI `prepaint` for pixel-exact edge anchors.
     pub measured_card_heights: Rc<RefCell<HashMap<String, f32>>>,
     pub next_z_index: u64,
@@ -176,6 +180,9 @@ pub struct NeonePlayApp {
     pub linked_search_gen: u64,
     pub linked_search_crawled_depth: u32,
     pub search_results_dismissed: bool,
+    /// Highlighted option index in the active search results / slash-command dropdown (defaults to 0).
+    pub search_selected_idx: usize,
+    pub last_search_query: String,
     /// Active 2s soft background pulse on the matched line (or card header) after jumping from search.
     pub search_line_highlight: Option<SearchLineHighlight>,
     pub search_highlight_seq: u64,
@@ -230,6 +237,8 @@ impl NeonePlayApp {
         let client = OneRecordClient::new(token_mgr);
 
         let search_app_weak = cx.weak_entity();
+        let search_nav_weak = cx.weak_entity();
+        let search_tab_weak = cx.weak_entity();
         let search_input = cx.new(|cx| {
             let mut inp = SimpleTextInput::new(
                 "Search, paste ONE Record URI, or type /command...",
@@ -237,14 +246,42 @@ impl NeonePlayApp {
                 cx,
             )
             .borderless();
-            inp.on_tab = Some(Box::new(|val, _, _| {
+            inp.on_tab = Some(Box::new(move |val, _, cx| {
+                let raw = val.trim();
+                if raw.starts_with('/') {
+                    if let Ok(Some(completed)) = search_tab_weak.update(cx, |app, _| {
+                        let cmds = matching_slash_commands(raw);
+                        if !cmds.is_empty() && app.search_selected_idx > 0 {
+                            let idx = app.search_selected_idx.min(cmds.len() - 1);
+                            let picked = cmds[idx].name;
+                            if !picked.eq_ignore_ascii_case(raw) {
+                                return Some(picked.to_string());
+                            }
+                        }
+                        tab_complete_slash_command(val).map(ToString::to_string)
+                    }) {
+                        return Some(completed);
+                    }
+                }
                 tab_complete_slash_command(val).map(ToString::to_string)
+            }));
+            inp.on_arrow_nav = Some(Box::new(move |val, delta, _, cx| {
+                search_nav_weak
+                    .update(cx, |app, cx| app.move_search_selection(val, delta, cx))
+                    .unwrap_or(false)
             }));
             inp.on_submit = Some(Box::new(move |val, window, cx| {
                 let raw = val.trim().to_string();
                 if raw.starts_with('/') {
                     let _ = search_app_weak.update(cx, |app, cx| {
-                        app.execute_slash_command(&raw, false, window, cx);
+                        let cmd_matches = matching_slash_commands(&raw);
+                        let cmd_to_run = if !cmd_matches.is_empty() {
+                            let idx = app.search_selected_idx.min(cmd_matches.len() - 1);
+                            cmd_matches[idx].name.to_string()
+                        } else {
+                            raw.clone()
+                        };
+                        app.execute_slash_command(&cmd_to_run, false, window, cx);
                         // Defer clearing search_input so we never re-entrantly borrow it inside handle_key_down
                         cx.spawn(async move |this, cx| {
                             let _ = this.update(cx, |app, cx| {
@@ -273,10 +310,12 @@ impl NeonePlayApp {
                 } else if !raw.is_empty() {
                     let _ = search_app_weak.update(cx, |app, cx| {
                         let matches = app.collect_search_matches(&raw);
-                        if let Some(first) = matches.into_iter().next() {
+                        if !matches.is_empty() {
+                            let idx = app.search_selected_idx.min(matches.len() - 1);
+                            let picked = matches.into_iter().nth(idx).unwrap();
                             app.focus_or_spawn_search_result(
-                                first.uri,
-                                first.matched_row_id,
+                                picked.uri,
+                                picked.matched_row_id,
                                 raw.clone(),
                                 window,
                                 cx,
@@ -375,8 +414,12 @@ impl NeonePlayApp {
         };
 
         cx.observe(&search_input, |this, inp, cx| {
-            this.search_results_dismissed = false;
             let raw = inp.read(cx).text().trim().to_string();
+            if raw != this.last_search_query {
+                this.last_search_query = raw.clone();
+                this.search_selected_idx = 0;
+                this.search_results_dismissed = false;
+            }
             let is_text_query = !raw.is_empty() && !raw.starts_with('/') && !is_valid_http_url(&raw);
             let target_depth = this.config.search_linked_depth.clamp(1, 10);
             if is_text_query
@@ -404,13 +447,16 @@ impl NeonePlayApp {
             config,
             ontology,
             client,
+            root_focus_handle: cx.focus_handle(),
             search_input,
             add_node_mode: false,
             nodes: HashMap::new(),
             edges: Vec::new(),
             viewport: CanvasViewport::default(),
             dragging_node: None,
+            marquee_selection: None,
             panning_canvas: None,
+            pan_start_screen: None,
             measured_card_heights: Rc::new(RefCell::new(HashMap::new())),
             next_z_index: 1,
             active_menu: None,
@@ -443,6 +489,8 @@ impl NeonePlayApp {
             linked_search_gen: 0,
             linked_search_crawled_depth: 0,
             search_results_dismissed: false,
+            search_selected_idx: 0,
+            last_search_query: String::new(),
             search_line_highlight: None,
             search_highlight_seq: 0,
             pending_search_focus: None,
@@ -1217,6 +1265,21 @@ impl NeonePlayApp {
             false,
             cx,
         );
+    }
+
+    pub fn set_canvas_drag_mode(&mut self, mode: CanvasDragMode, cx: &mut Context<Self>) {
+        self.config.canvas_drag_mode = mode;
+        self.persist_config();
+        let msg = match mode {
+            CanvasDragMode::PanDefaultShiftSelect => {
+                "Canvas drag: Pan by default · Shift+drag to select multiple cards"
+            }
+            CanvasDragMode::SelectDefault => {
+                "Canvas drag: Multi-select box by default · right/middle or Alt+drag to pan"
+            }
+        };
+        self.show_toast(msg, false, cx);
+        cx.notify();
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -2743,7 +2806,43 @@ impl NeonePlayApp {
         );
     }
 
-    /// Execute a top-bar slash command (e.g. `/expand-full`, `/layout`).
+    /// Move the active highlighted option up/down in the search results or slash-command dropdown.
+    pub fn move_search_selection(&mut self, raw: &str, delta: i32, cx: &mut Context<Self>) -> bool {
+        let trimmed = raw.trim();
+        let len = if trimmed.starts_with('/') {
+            matching_slash_commands(trimmed).len()
+        } else if !trimmed.is_empty() && !is_valid_http_url(trimmed) {
+            self.collect_search_matches(trimmed).len().min(25)
+        } else {
+            0
+        };
+        if len == 0 {
+            return false;
+        }
+        self.search_results_dismissed = false;
+        let cur = self.search_selected_idx.min(len - 1) as isize;
+        let next = (cur + delta as isize).rem_euclid(len as isize) as usize;
+        self.search_selected_idx = next;
+        cx.notify();
+        true
+    }
+
+    /// Focus the top search bar immediately (used by Ctrl+K / Cmd+K) so the user can start typing right away.
+    pub fn focus_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_menu = None;
+        self.closing_menu = None;
+        self.notification_center_open = false;
+        self.notification_center_closing = false;
+        self.search_results_dismissed = false;
+        self.search_selected_idx = 0;
+        let fh = self.search_input.read(cx).focus_handle.clone();
+        fh.focus(window, cx);
+        self.search_input
+            .update(cx, |inp, cx| inp.select_all_and_notify(cx));
+        cx.notify();
+    }
+
+    /// Execute a top-bar slash command (e.g. `/expand-full`, `/layout`, `/create`).
     pub fn execute_slash_command(
         &mut self,
         raw: &str,
@@ -2754,7 +2853,7 @@ impl NeonePlayApp {
         let Some(cmd) = resolve_slash_command(raw) else {
             self.show_toast(
                 format!(
-                    "Unknown command '{}' — try /expand-full, /layout, /collapse, or /fit",
+                    "Unknown command '{}' — try /expand-full, /layout, /collapse, /fit, /create, or /theme {{system, light, dark}}",
                     raw.trim()
                 ),
                 true,
@@ -2772,6 +2871,20 @@ impl NeonePlayApp {
             SlashCommand::Layout => self.auto_layout_canvas(window, cx),
             SlashCommand::Collapse => self.collapse_all_cards(cx),
             SlashCommand::Fit => self.fit_canvas_to_viewport(window, cx),
+            SlashCommand::Create => {
+                if self.active_menu != Some(MenuTab::Create) {
+                    self.open_menu(MenuTab::Create, cx);
+                }
+            }
+            SlashCommand::Theme(mode) => {
+                self.set_theme_mode(mode, cx);
+                let label = match mode {
+                    ThemeMode::System => "System",
+                    ThemeMode::Light => "Light",
+                    ThemeMode::Dark => "Dark",
+                };
+                self.show_toast(format!("Theme set to {label}"), false, cx);
+            }
         }
     }
 
@@ -3091,9 +3204,38 @@ impl Render for NeonePlayApp {
             self.system_dark_mode = sys_dark;
             text_input::set_input_dark_mode(self.is_dark_mode());
         }
+        // Keep root focus active when nothing else is focused so Ctrl+K / Escape always work immediately
+        if window.focused(cx).is_none() {
+            self.root_focus_handle.focus(window, cx);
+        }
         let theme = self.theme();
 
         div()
+            .id("neoneplay-root")
+            .track_focus(&self.root_focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let mods = &event.keystroke.modifiers;
+                if (mods.control || mods.platform)
+                    && !mods.alt
+                    && event.keystroke.key.eq_ignore_ascii_case("k")
+                {
+                    this.focus_search_bar(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" {
+                    if this.notification_center_open {
+                        this.close_notification_center(cx);
+                        cx.stop_propagation();
+                    } else if this.active_menu.is_some() {
+                        this.close_menu(cx);
+                        cx.stop_propagation();
+                    } else if !this.search_results_dismissed {
+                        this.search_results_dismissed = true;
+                        cx.notify();
+                    }
+                }
+            }))
             .relative()
             .size_full()
             .bg(theme.canvas_bg)

@@ -910,6 +910,8 @@ pub enum SlashCommand {
     Layout,
     Collapse,
     Fit,
+    Create,
+    Theme(neoneplay_storage::ThemeMode),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -940,11 +942,38 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "/fit",
         description: "Fit and center all cards in the viewport",
     },
+    SlashCommandDef {
+        command: SlashCommand::Create,
+        name: "/create",
+        description: "Open the Create Logistics Object modal",
+    },
+    SlashCommandDef {
+        command: SlashCommand::Theme(neoneplay_storage::ThemeMode::System),
+        name: "/theme system",
+        description: "Follow OS / browser theme automatically",
+    },
+    SlashCommandDef {
+        command: SlashCommand::Theme(neoneplay_storage::ThemeMode::Light),
+        name: "/theme light",
+        description: "Switch interface to Light theme",
+    },
+    SlashCommandDef {
+        command: SlashCommand::Theme(neoneplay_storage::ThemeMode::Dark),
+        name: "/theme dark",
+        description: "Switch interface to Dark theme",
+    },
 ];
+
+fn normalize_slash_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
 
 /// Return matching slash commands for a raw top-bar input starting with `/`.
 pub fn matching_slash_commands(raw: &str) -> Vec<SlashCommandDef> {
-    let q = raw.trim().to_lowercase();
+    let q = normalize_slash_query(raw);
     if !q.starts_with('/') {
         return Vec::new();
     }
@@ -960,7 +989,7 @@ pub fn matching_slash_commands(raw: &str) -> Vec<SlashCommandDef> {
 
 /// Resolve a slash command string by exact name or unique prefix match.
 pub fn resolve_slash_command(raw: &str) -> Option<SlashCommand> {
-    let q = raw.trim().to_lowercase();
+    let q = normalize_slash_query(raw);
     if !q.starts_with('/') {
         return None;
     }
@@ -982,11 +1011,10 @@ pub fn resolve_slash_command(raw: &str) -> Option<SlashCommand> {
 /// - Otherwise completes to the first matching command.
 /// - Returns `None` for non-command inputs so regular Tab navigation is unaffected.
 pub fn tab_complete_slash_command(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with('/') {
+    let q = normalize_slash_query(raw);
+    if !q.starts_with('/') {
         return None;
     }
-    let q = trimmed.to_lowercase();
     if let Some(idx) = SLASH_COMMANDS.iter().position(|def| def.name == q) {
         return Some(SLASH_COMMANDS[(idx + 1) % SLASH_COMMANDS.len()].name);
     }
@@ -1504,6 +1532,71 @@ pub struct FullTextHit {
     pub rank: u8,
     pub snippet: String,
     pub matched_row_id: Option<String>,
+}
+
+/// Active card drag operation (single card or multi-selected group moved in lockstep).
+#[derive(Debug, Clone)]
+pub struct CardDragState {
+    pub start_world: CanvasPoint,
+    pub initial_positions: Vec<(String, CanvasPoint)>,
+}
+
+/// Active marquee box selection dragged over empty canvas space.
+#[derive(Debug, Clone)]
+pub struct MarqueeSelection {
+    pub start_screen: (f32, f32),
+    pub current_screen: (f32, f32),
+    /// Existing selection preserved when Shift was held at drag start.
+    pub base_selection: HashSet<String>,
+}
+
+impl MarqueeSelection {
+    /// Normalized screen-space bounding box `(left, top, width, height)`.
+    pub fn screen_rect(&self) -> (f32, f32, f32, f32) {
+        let min_x = self.start_screen.0.min(self.current_screen.0);
+        let min_y = self.start_screen.1.min(self.current_screen.1);
+        let max_x = self.start_screen.0.max(self.current_screen.0);
+        let max_y = self.start_screen.1.max(self.current_screen.1);
+        (min_x, min_y, max_x - min_x, max_y - min_y)
+    }
+
+    pub fn is_drag(&self) -> bool {
+        let (_, _, w, h) = self.screen_rect();
+        w >= 4.0 || h >= 4.0
+    }
+}
+
+/// Return all card URIs whose world-space bounding box intersects the given screen-space marquee rect.
+pub fn nodes_intersecting_screen_rect(
+    nodes: &HashMap<String, LoNodeState>,
+    measured_heights: &HashMap<String, f32>,
+    adding_on_card: Option<&str>,
+    viewport: CanvasViewport,
+    screen_rect: (f32, f32, f32, f32),
+) -> HashSet<String> {
+    let vp = sanitize_viewport(viewport);
+    let (sx, sy, sw, sh) = screen_rect;
+    let wx0 = (sx - vp.x) / vp.zoom;
+    let wy0 = (sy - vp.y) / vp.zoom;
+    let wx1 = (sx + sw - vp.x) / vp.zoom;
+    let wy1 = (sy + sh - vp.y) / vp.zoom;
+
+    let mut out = HashSet::new();
+    for (uri, node) in nodes {
+        let is_adding = adding_on_card == Some(uri.as_str());
+        let h = measured_heights
+            .get(uri)
+            .copied()
+            .unwrap_or_else(|| node.estimated_card_height(is_adding));
+        let nx0 = node.position.x;
+        let ny0 = node.position.y;
+        let nx1 = nx0 + CARD_WIDTH;
+        let ny1 = ny0 + h;
+        if nx1 >= wx0 && nx0 <= wx1 && ny1 >= wy0 && ny0 <= wy1 {
+            out.insert(uri.clone());
+        }
+    }
+    out
 }
 
 /// Active 2-second soft background pulse on a search-matched card line (or header when `row_id` is `None`).
@@ -2213,9 +2306,68 @@ mod tests {
         assert_eq!(tab_complete_slash_command("/"), Some("/expand-full"));
         assert_eq!(tab_complete_slash_command("/exp"), Some("/expand-full"));
         assert_eq!(tab_complete_slash_command("/lay"), Some("/layout"));
+        assert_eq!(tab_complete_slash_command("/cr"), Some("/create"));
+        assert_eq!(resolve_slash_command("/create"), Some(SlashCommand::Create));
+        assert_eq!(
+            resolve_slash_command("/theme system"),
+            Some(SlashCommand::Theme(neoneplay_storage::ThemeMode::System))
+        );
+        assert_eq!(
+            resolve_slash_command("/theme   light"),
+            Some(SlashCommand::Theme(neoneplay_storage::ThemeMode::Light))
+        );
+        assert_eq!(
+            resolve_slash_command("/theme dark"),
+            Some(SlashCommand::Theme(neoneplay_storage::ThemeMode::Dark))
+        );
+        assert_eq!(
+            resolve_slash_command("/theme d"),
+            Some(SlashCommand::Theme(neoneplay_storage::ThemeMode::Dark))
+        );
+        assert_eq!(tab_complete_slash_command("/theme"), Some("/theme system"));
+        assert_eq!(tab_complete_slash_command("/theme l"), Some("/theme light"));
         assert_eq!(tab_complete_slash_command("/expand-full"), Some("/layout"));
-        assert_eq!(tab_complete_slash_command("/fit"), Some("/expand-full"));
+        assert_eq!(tab_complete_slash_command("/fit"), Some("/create"));
+        assert_eq!(tab_complete_slash_command("/theme dark"), Some("/expand-full"));
         assert_eq!(tab_complete_slash_command("shipment"), None);
+
+        // Marquee rectangle intersects only cards overlapping its world-space bounds
+        let mut nodes_map = HashMap::new();
+        nodes_map.insert(
+            "http://example.org/lo/1".to_string(),
+            LoNodeState::new(
+                "http://example.org/lo/1".to_string(),
+                CanvasPoint { x: 100.0, y: 100.0 },
+            ),
+        );
+        nodes_map.insert(
+            "http://example.org/lo/2".to_string(),
+            LoNodeState::new(
+                "http://example.org/lo/2".to_string(),
+                CanvasPoint { x: 520.0, y: 120.0 },
+            ),
+        );
+        nodes_map.insert(
+            "http://example.org/lo/3".to_string(),
+            LoNodeState::new(
+                "http://example.org/lo/3".to_string(),
+                CanvasPoint { x: 1200.0, y: 800.0 },
+            ),
+        );
+        let picked = nodes_intersecting_screen_rect(
+            &nodes_map,
+            &HashMap::new(),
+            None,
+            CanvasViewport {
+                x: 0.0,
+                y: 0.0,
+                zoom: 1.0,
+            },
+            (80.0, 80.0, 600.0, 260.0),
+        );
+        assert!(picked.contains("http://example.org/lo/1"));
+        assert!(picked.contains("http://example.org/lo/2"));
+        assert!(!picked.contains("http://example.org/lo/3"));
 
         // Soft 2s search pulse curve starts at 0, peaks softly, and settles to 0
         assert_eq!(search_pulse_intensity(0.0), 0.0);

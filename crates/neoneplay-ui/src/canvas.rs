@@ -18,11 +18,11 @@ use neoneplay_ontology::XSD_NS;
 use crate::NeonePlayApp;
 use crate::icons::{Icon, icon_px, icon_rem};
 use crate::state::{
-    CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState, MenuTab,
-    compute_edge_geometry, compute_floating_edge_anchors, compute_self_loop_anchors,
-    fit_viewport_to_nodes, format_display_value, is_rect_in_viewport, match_loaded_node_full_text,
-    quantize_rem_size_px, sanitize_viewport, search_pulse_intensity, short_iri_name,
-    short_uri_tail, zoom_viewport_at,
+    CARD_WIDTH, CardDragState, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState,
+    MarqueeSelection, MenuTab, compute_edge_geometry, compute_floating_edge_anchors,
+    compute_self_loop_anchors, fit_viewport_to_nodes, format_display_value, is_rect_in_viewport,
+    match_loaded_node_full_text, nodes_intersecting_screen_rect, quantize_rem_size_px,
+    sanitize_viewport, search_pulse_intensity, short_iri_name, short_uri_tail, zoom_viewport_at,
 };
 use crate::theme::{lerp_rgba, parse_hex_color, transition_200ms};
 
@@ -354,7 +354,6 @@ impl NeonePlayApp {
 
         let is_empty_canvas = node_order.is_empty();
         let is_interacting = self.dragging_node.is_some() || self.panning_canvas.is_some();
-        let dragging_uri = self.dragging_node.as_ref().map(|(u, _, _)| u.as_str());
         let card_elements: Vec<_> = node_order
             .iter()
             .filter_map(|(_, uri)| {
@@ -367,7 +366,10 @@ impl NeonePlayApp {
                 let cull_world_h = self.node_world_height(uri, node)
                     + if is_measured { 0.0 } else { 140.0 };
                 let scaled_h = cull_world_h * viewport.zoom;
-                let is_dragging = dragging_uri == Some(*uri);
+                let is_dragging = self
+                    .dragging_node
+                    .as_ref()
+                    .is_some_and(|d| d.initial_positions.iter().any(|(u, _)| u == *uri));
                 if !is_dragging
                     && !is_rect_in_viewport(sx, sy, scaled_w, scaled_h, vw, vh, CULL_MARGIN)
                 {
@@ -416,10 +418,11 @@ impl NeonePlayApp {
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     if this.active_menu.is_some() || this.closing_menu.is_some() {
                         return;
                     }
+                    this.root_focus_handle.focus(window, cx);
                     this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
                     this.search_results_dismissed = true;
                     let mx: f32 = event.position.x.into();
@@ -436,20 +439,107 @@ impl NeonePlayApp {
                             this.search_input.update(cx, |inp, cx| inp.set_value("", cx));
                         }
                     } else {
-                        this.panning_canvas = Some((mx - this.viewport.x, my - this.viewport.y));
+                        let start_marquee = match this.config.canvas_drag_mode {
+                            neoneplay_storage::CanvasDragMode::PanDefaultShiftSelect => {
+                                event.modifiers.shift
+                            }
+                            neoneplay_storage::CanvasDragMode::SelectDefault => {
+                                !(event.modifiers.alt
+                                    || event.modifiers.control
+                                    || event.modifiers.platform)
+                            }
+                        };
+                        if start_marquee {
+                            let additive = match this.config.canvas_drag_mode {
+                                neoneplay_storage::CanvasDragMode::PanDefaultShiftSelect => {
+                                    event.modifiers.control || event.modifiers.platform
+                                }
+                                neoneplay_storage::CanvasDragMode::SelectDefault => {
+                                    event.modifiers.shift
+                                }
+                            };
+                            let base_selection = if additive {
+                                this.hub.selected_nodes.clone()
+                            } else {
+                                std::collections::HashSet::new()
+                            };
+                            this.marquee_selection = Some(MarqueeSelection {
+                                start_screen: (mx, my),
+                                current_screen: (mx, my),
+                                base_selection,
+                            });
+                        } else {
+                            this.panning_canvas =
+                                Some((mx - this.viewport.x, my - this.viewport.y));
+                            this.pan_start_screen = Some((mx, my));
+                        }
                     }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.active_menu.is_some() || this.closing_menu.is_some() {
+                        return;
+                    }
+                    this.root_focus_handle.focus(window, cx);
+                    this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
+                    let mx: f32 = event.position.x.into();
+                    let my: f32 = event.position.y.into();
+                    this.panning_canvas = Some((mx - this.viewport.x, my - this.viewport.y));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.active_menu.is_some() || this.closing_menu.is_some() {
+                        return;
+                    }
+                    this.root_focus_handle.focus(window, cx);
+                    this.viewport_anim_gen = this.viewport_anim_gen.wrapping_add(1);
+                    let mx: f32 = event.position.x.into();
+                    let my: f32 = event.position.y.into();
+                    this.panning_canvas = Some((mx - this.viewport.x, my - this.viewport.y));
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 let mx: f32 = event.position.x.into();
                 let my: f32 = event.position.y.into();
-                if let Some((ref uri, offset_x, offset_y)) = this.dragging_node.clone() {
-                    if let Some(node) = this.nodes.get_mut(uri) {
-                        node.position.x = (mx - this.viewport.x) / this.viewport.zoom - offset_x;
-                        node.position.y = (my - this.viewport.y) / this.viewport.zoom - offset_y;
-                        cx.notify();
+                if let Some(drag) = this.dragging_node.clone() {
+                    let cur_wx = (mx - this.viewport.x) / this.viewport.zoom;
+                    let cur_wy = (my - this.viewport.y) / this.viewport.zoom;
+                    let dx = cur_wx - drag.start_world.x;
+                    let dy = cur_wy - drag.start_world.y;
+                    for (uri, init_pos) in drag.initial_positions {
+                        if let Some(node) = this.nodes.get_mut(&uri) {
+                            node.position.x = init_pos.x + dx;
+                            node.position.y = init_pos.y + dy;
+                        }
                     }
+                    cx.notify();
+                } else if let Some(ref mut marquee) = this.marquee_selection {
+                    marquee.current_screen = (mx, my);
+                    let rect = marquee.screen_rect();
+                    let base = marquee.base_selection.clone();
+                    let is_drag = marquee.is_drag();
+                    if is_drag {
+                        let heights = this.measured_card_heights.borrow();
+                        let mut next_sel = base;
+                        for uri in nodes_intersecting_screen_rect(
+                            &this.nodes,
+                            &heights,
+                            this.card_editor.adding_on_card.as_deref(),
+                            this.viewport,
+                            rect,
+                        ) {
+                            next_sel.insert(uri);
+                        }
+                        this.hub.selected_nodes = next_sel;
+                    }
+                    cx.notify();
                 } else if let Some((start_x, start_y)) = this.panning_canvas {
                     this.viewport.x = mx - start_x;
                     this.viewport.y = my - start_y;
@@ -458,10 +548,51 @@ impl NeonePlayApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    let mut changed = false;
+                    if let Some(marquee) = this.marquee_selection.take() {
+                        if !marquee.is_drag() && marquee.base_selection.is_empty() {
+                            if !this.hub.selected_nodes.is_empty() {
+                                this.hub.selected_nodes.clear();
+                            }
+                        }
+                        changed = true;
+                    }
+                    if let Some((sx, sy)) = this.pan_start_screen.take() {
+                        let mx: f32 = event.position.x.into();
+                        let my: f32 = event.position.y.into();
+                        if (mx - sx).abs() < 4.0
+                            && (my - sy).abs() < 4.0
+                            && !this.hub.selected_nodes.is_empty()
+                        {
+                            this.hub.selected_nodes.clear();
+                            changed = true;
+                        }
+                    }
                     if this.dragging_node.is_some() || this.panning_canvas.is_some() {
                         this.dragging_node = None;
                         this.panning_canvas = None;
+                        this.persist_config();
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _event: &MouseUpEvent, _, cx| {
+                    if this.panning_canvas.take().is_some() {
+                        this.persist_config();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _event: &MouseUpEvent, _, cx| {
+                    if this.panning_canvas.take().is_some() {
                         this.persist_config();
                         cx.notify();
                     }
@@ -735,6 +866,27 @@ impl NeonePlayApp {
             })
             // Layer 4: Proportionally scaled, z-ordered LOCard nodes
             .children(card_elements)
+            // Layer 4.5: Marquee multi-selection rectangle overlay
+            .when_some(
+                self.marquee_selection
+                    .as_ref()
+                    .filter(|m| m.is_drag())
+                    .map(|m| m.screen_rect()),
+                |el, (mx, my, mw, mh)| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(mx))
+                            .top(px(my))
+                            .w(px(mw))
+                            .h(px(mh))
+                            .rounded_sm()
+                            .bg(rgba(0x7c3aed24))
+                            .border_1()
+                            .border_color(theme.accent),
+                    )
+                },
+            )
             // Layer 5: Bottom-left Zoom & Fit Controls (center-anchored zoom!)
             .child(
                 div()
@@ -1141,24 +1293,62 @@ impl NeonePlayApp {
                     .cursor_grab()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            this.root_focus_handle.focus(window, cx);
                             this.bring_node_to_front(&uri_drag);
                             this.hub.selected_lo_uri = Some(uri_drag.to_string());
                             if event.click_count >= 2 {
                                 this.toggle_card_expansion(&uri_drag, cx);
                                 return;
                             }
+                            if event.modifiers.shift {
+                                if !this.hub.selected_nodes.remove(uri_drag.as_ref()) {
+                                    this.hub.selected_nodes.insert(uri_drag.to_string());
+                                }
+                                cx.notify();
+                                return;
+                            }
                             let mx: f32 = event.position.x.into();
                             let my: f32 = event.position.y.into();
-                            if let Some(n) = this.nodes.get(uri_drag.as_ref()) {
-                                let world_x = (mx - this.viewport.x) / this.viewport.zoom;
-                                let world_y = (my - this.viewport.y) / this.viewport.zoom;
-                                this.dragging_node = Some((
-                                    uri_drag.to_string(),
-                                    world_x - n.position.x,
-                                    world_y - n.position.y,
-                                ));
+                            let start_world = CanvasPoint {
+                                x: (mx - this.viewport.x) / this.viewport.zoom,
+                                y: (my - this.viewport.y) / this.viewport.zoom,
+                            };
+
+                            // If dragging a card that is part of a multi-selection, move ALL selected cards together!
+                            let initial_positions: Vec<(String, CanvasPoint)> = if this
+                                .hub
+                                .selected_nodes
+                                .contains(uri_drag.as_ref())
+                                && this.hub.selected_nodes.len() > 1
+                            {
+                                let selected_uris: Vec<String> =
+                                    this.hub.selected_nodes.iter().cloned().collect();
+                                for u in &selected_uris {
+                                    this.bring_node_to_front(u);
+                                }
+                                selected_uris
+                                    .into_iter()
+                                    .filter_map(|u| {
+                                        this.nodes.get(&u).map(|n| (u, n.position))
+                                    })
+                                    .collect()
+                            } else {
+                                if !this.hub.selected_nodes.contains(uri_drag.as_ref()) {
+                                    this.hub.selected_nodes.clear();
+                                }
+                                this.nodes
+                                    .get(uri_drag.as_ref())
+                                    .map(|n| vec![(uri_drag.to_string(), n.position)])
+                                    .unwrap_or_default()
+                            };
+
+                            if !initial_positions.is_empty() {
+                                this.dragging_node = Some(CardDragState {
+                                    start_world,
+                                    initial_positions,
+                                });
                             }
                             cx.notify();
                         }),

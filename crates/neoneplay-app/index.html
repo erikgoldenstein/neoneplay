@@ -31,6 +31,18 @@
         -webkit-user-select: none;
       }
     </style>
+    <script>
+      window.addEventListener("keydown", function (e) {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "k" || e.key === "K")) {
+          e.preventDefault();
+        }
+      });
+      window.addEventListener("contextmenu", function (e) {
+        if (e.target && e.target.tagName === "CANVAS") {
+          e.preventDefault();
+        }
+      });
+    </script>
   </head>
   <body></body>
 </html>
