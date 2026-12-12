@@ -348,6 +348,12 @@ impl NeonePlayApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
+                                .on_scroll(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_pinch(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     div()
                                         .px_3()
@@ -360,91 +366,120 @@ impl NeonePlayApp {
                                         .child("Slash Commands")
                                         .child("↑↓ navigate · Tab complete · Enter ↵"),
                                 )
-                                .children({
-                                    let active_cmd_idx = self
-                                        .search_selected_idx
-                                        .min(cmd_matches.len().saturating_sub(1));
-                                    cmd_matches.into_iter().enumerate().map(|(idx, def)| {
-                                        let cmd_name = def.name;
-                                        let is_active = idx == active_cmd_idx;
-                                        div()
-                                            .id(gpui::ElementId::Name(
-                                                format!("slash-cmd-{cmd_name}").into(),
-                                            ))
-                                            .cursor_pointer()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_lg()
-                                            .bg(if is_active {
-                                                theme.accent_soft
-                                            } else {
-                                                gpui::rgba(0x00000000)
-                                            })
-                                            .border_1()
-                                            .border_color(if is_active {
-                                                theme.accent_border
-                                            } else {
-                                                gpui::rgba(0x00000000)
-                                            })
-                                            .hover(|s| s.bg(theme.accent_soft))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .on_hover(cx.listener(move |this, &hovered, _, cx| {
-                                                if hovered && this.search_selected_idx != idx {
-                                                    this.search_selected_idx = idx;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.execute_slash_command(
-                                                    cmd_name, true, window, cx,
-                                                );
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme.accent_text)
-                                                    .child(cmd_name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(if is_active {
-                                                                theme.text_primary
-                                                            } else {
-                                                                theme.text_muted
-                                                            })
-                                                            .child(def.description),
-                                                    )
-                                                    .when(is_active, |el| {
-                                                        el.child(
+                                .child(
+                                    div()
+                                        .id("slash-command-palette-scroll")
+                                        .max_h(px(300.0))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.slash_cmd_scroll_handle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .on_scroll(|_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .children({
+                                            let active_cmd_idx = self
+                                                .search_selected_idx
+                                                .min(cmd_matches.len().saturating_sub(1));
+                                            cmd_matches
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, def)| {
+                                                    let cmd_name = def.name;
+                                                    let is_active = idx == active_cmd_idx;
+                                                    div()
+                                                        .id(gpui::ElementId::Name(
+                                                            format!("slash-cmd-{cmd_name}").into(),
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded_lg()
+                                                        .bg(if is_active {
+                                                            theme.accent_soft
+                                                        } else {
+                                                            gpui::rgba(0x00000000)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_active {
+                                                            theme.accent_border
+                                                        } else {
+                                                            gpui::rgba(0x00000000)
+                                                        })
+                                                        .hover(|s| s.bg(theme.accent_soft))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_3()
+                                                        .on_hover(cx.listener(
+                                                            move |this, &hovered, _, cx| {
+                                                                if hovered
+                                                                    && this.search_selected_idx
+                                                                        != idx
+                                                                {
+                                                                    this.search_selected_idx = idx;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.execute_slash_command(
+                                                                    cmd_name, true, window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
                                                             div()
-                                                                .px_1p5()
-                                                                .py_0p5()
-                                                                .rounded_sm()
-                                                                .bg(theme.card_bg)
-                                                                .border_1()
-                                                                .border_color(theme.accent_border)
                                                                 .text_xs()
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
                                                                 .text_color(theme.accent_text)
-                                                                .child("↵"),
+                                                                .child(cmd_name),
                                                         )
-                                                    }),
-                                            )
-                                    })
-                                    .collect::<Vec<_>>()
-                                }),
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(if is_active {
+                                                                            theme.text_primary
+                                                                        } else {
+                                                                            theme.text_muted
+                                                                        })
+                                                                        .child(def.description),
+                                                                )
+                                                                .when(is_active, |el| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py_0p5()
+                                                                            .rounded_sm()
+                                                                            .bg(theme.card_bg)
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                theme.accent_border,
+                                                                            )
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                theme.accent_text,
+                                                                            )
+                                                                            .child("↵"),
+                                                                    )
+                                                                }),
+                                                        )
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }),
+                                ),
                         )
                     })
                     // Floating Full-Text Search Results dropdown (loaded objects + optional linked objects)
@@ -552,6 +587,7 @@ impl NeonePlayApp {
                                             .id("full-text-search-results-scroll")
                                             .max_h(px(320.0))
                                             .overflow_y_scroll()
+                                            .track_scroll(&self.search_results_scroll_handle)
                                             .p_1p5()
                                             .flex()
                                             .flex_col()

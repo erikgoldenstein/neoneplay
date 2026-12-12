@@ -11,7 +11,7 @@ pub mod theme;
 use chrono::Utc;
 use gpui::{
     AnimationExt, App, Context, Entity, FocusHandle, InteractiveElement, KeyDownEvent, ParentElement,
-    Render, Styled, Window, div, prelude::*, px, rgb,
+    Render, ScrollHandle, Styled, Window, div, prelude::*, px, rgb,
 };
 use neoneplay_auth::{AuthCredentials, AuthMethod, SecretBundle, ServerConfig, TokenManager};
 use neoneplay_core::{
@@ -186,6 +186,8 @@ pub struct NeonePlayApp {
     /// Highlighted option index in the active search results / slash-command dropdown (defaults to 0).
     pub search_selected_idx: usize,
     pub last_search_query: String,
+    pub search_results_scroll_handle: ScrollHandle,
+    pub slash_cmd_scroll_handle: ScrollHandle,
     /// Active 2s soft background pulse on the matched line (or card header) after jumping from search.
     pub search_line_highlight: Option<SearchLineHighlight>,
     pub search_highlight_seq: u64,
@@ -423,6 +425,8 @@ impl NeonePlayApp {
                 this.last_search_query = raw.clone();
                 this.search_selected_idx = 0;
                 this.search_results_dismissed = false;
+                this.search_results_scroll_handle.scroll_to_item(0);
+                this.slash_cmd_scroll_handle.scroll_to_item(0);
             }
             let is_text_query = !raw.is_empty() && !raw.starts_with('/') && !is_valid_http_url(&raw);
             let target_depth = this.config.search_linked_depth.clamp(1, 10);
@@ -496,6 +500,8 @@ impl NeonePlayApp {
             search_results_dismissed: false,
             search_selected_idx: 0,
             last_search_query: String::new(),
+            search_results_scroll_handle: ScrollHandle::new(),
+            slash_cmd_scroll_handle: ScrollHandle::new(),
             search_line_highlight: None,
             search_highlight_seq: 0,
             pending_search_focus: None,
@@ -2944,10 +2950,12 @@ impl NeonePlayApp {
         );
     }
 
-    /// Move the active highlighted option up/down in the search results or slash-command dropdown.
+    /// Move the active highlighted option up/down in the search results or slash-command dropdown
+    /// and scroll the dropdown list automatically when the selected item leaves the visible area.
     pub fn move_search_selection(&mut self, raw: &str, delta: i32, cx: &mut Context<Self>) -> bool {
         let trimmed = raw.trim();
-        let len = if trimmed.starts_with('/') {
+        let is_cmd = trimmed.starts_with('/');
+        let len = if is_cmd {
             matching_slash_commands(trimmed).len()
         } else if !trimmed.is_empty() && !is_valid_http_url(trimmed) {
             self.collect_search_matches(trimmed).len().min(25)
@@ -2961,6 +2969,11 @@ impl NeonePlayApp {
         let cur = self.search_selected_idx.min(len - 1) as isize;
         let next = (cur + delta as isize).rem_euclid(len as isize) as usize;
         self.search_selected_idx = next;
+        if is_cmd {
+            self.slash_cmd_scroll_handle.scroll_to_item(next);
+        } else {
+            self.search_results_scroll_handle.scroll_to_item(next);
+        }
         cx.notify();
         true
     }
@@ -2973,6 +2986,8 @@ impl NeonePlayApp {
         self.notification_center_closing = false;
         self.search_results_dismissed = false;
         self.search_selected_idx = 0;
+        self.search_results_scroll_handle.scroll_to_item(0);
+        self.slash_cmd_scroll_handle.scroll_to_item(0);
         let fh = self.search_input.read(cx).focus_handle.clone();
         fh.focus(window, cx);
         self.search_input
