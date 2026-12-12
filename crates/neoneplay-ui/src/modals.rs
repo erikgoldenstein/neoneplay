@@ -131,12 +131,19 @@ impl NeonePlayApp {
         // Backdrop + fixed-size centered shadcn Dialog shell (always 920x680, scrollable body, 200ms enter & exit)
         div()
             .id("unified-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x09090b88))
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_pinch(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
