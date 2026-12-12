@@ -18,14 +18,28 @@ pub enum StorageError {
 }
 
 /// Default duration (in seconds) before notifications auto-dismiss when not hovered.
-pub const DEFAULT_NOTIFICATION_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_NOTIFICATION_TIMEOUT_SECS: u64 = 5;
 
 /// Default traversal depth (hops) when full-text search inspects linked Logistics Objects.
 pub const DEFAULT_SEARCH_LINKED_DEPTH: u32 = 3;
 
+/// Interface color theme mode (defaults to following the OS / browser preference).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 /// Complete persisted application configuration (survives restarts on native & web).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Interface theme preference: `system` (default), `light`, or `dark`.
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    /// Legacy boolean kept in sync for backward compatibility with older configs.
     #[serde(default)]
     pub dark_mode: bool,
     /// Duration in seconds before notifications auto-dismiss when not hovered.
@@ -82,6 +96,7 @@ fn default_proxy_url() -> Option<String> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            theme_mode: ThemeMode::System,
             dark_mode: false,
             notification_timeout_secs: DEFAULT_NOTIFICATION_TIMEOUT_SECS,
             search_linked_objects: false,
@@ -264,9 +279,11 @@ mod tests {
     #[test]
     fn app_config_roundtrips_json() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.notification_timeout_secs, 10);
+        assert_eq!(cfg.theme_mode, ThemeMode::System);
+        assert_eq!(cfg.notification_timeout_secs, 5);
         assert!(!cfg.search_linked_objects);
         assert_eq!(cfg.search_linked_depth, 3);
+        cfg.theme_mode = ThemeMode::Dark;
         cfg.dark_mode = true;
         cfg.notification_timeout_secs = 25;
         cfg.search_linked_objects = true;
@@ -278,6 +295,7 @@ mod tests {
         ));
         let json = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.theme_mode, ThemeMode::Dark);
         assert!(decoded.dark_mode);
         assert_eq!(decoded.notification_timeout_secs, 25);
         assert!(decoded.search_linked_objects);
@@ -285,9 +303,10 @@ mod tests {
         assert_eq!(decoded.servers.len(), 1);
         assert!(decoded.servers[0].use_proxy);
 
-        // Legacy configs without new fields fall back to defaults (10s timeout, linked search off, depth 3)
+        // Legacy configs without new fields fall back to defaults (System theme, 5s timeout, linked search off, depth 3)
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.notification_timeout_secs, 10);
+        assert_eq!(legacy.theme_mode, ThemeMode::System);
+        assert_eq!(legacy.notification_timeout_secs, 5);
         assert!(!legacy.search_linked_objects);
         assert_eq!(legacy.search_linked_depth, 3);
     }
