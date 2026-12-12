@@ -6,7 +6,7 @@ use neoneplay_core::{CanvasPoint, jsonld::is_valid_http_url};
 
 use crate::NeonePlayApp;
 use crate::icons::{Icon, icon_px};
-use crate::state::MenuTab;
+use crate::state::{MenuTab, matching_slash_commands, resolve_slash_command};
 use crate::theme::{lerp_rgba, transition_smooth_240ms};
 
 impl NeonePlayApp {
@@ -17,7 +17,15 @@ impl NeonePlayApp {
         let search_input_ref = self.search_input.read(cx);
         let search_text = search_input_ref.text().to_string();
         let search_focused = search_input_ref.focus_handle.is_focused(window);
-        let is_uri = is_valid_http_url(search_text.trim());
+        let trimmed_search = search_text.trim();
+        let is_uri = is_valid_http_url(trimmed_search);
+        let is_command = trimmed_search.starts_with('/');
+        let cmd_matches = if is_command {
+            matching_slash_commands(trimmed_search)
+        } else {
+            Vec::new()
+        };
+        let can_run_cmd = is_command && resolve_slash_command(trimmed_search).is_some();
         let selected_count = self.hub.selected_nodes.len();
         let ont_count = self.ontology.active_sources.len();
         let live_watch = self.hub.live_watch_enabled;
@@ -94,9 +102,10 @@ impl NeonePlayApp {
                             ),
                     ),
             )
-            // Centered pill Searchbar
+            // Centered pill Searchbar + Slash Command palette
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .max_w(px(640.0))
@@ -105,7 +114,7 @@ impl NeonePlayApp {
                     .rounded_full()
                     .bg(theme.input_bg)
                     .border_1()
-                    .border_color(if self.add_node_mode || search_focused {
+                    .border_color(if self.add_node_mode || search_focused || is_command {
                         theme.accent
                     } else {
                         theme.input_border
@@ -122,6 +131,41 @@ impl NeonePlayApp {
                             .items_center()
                             .child(self.search_input.clone()),
                     )
+                    .when(is_command, |el| {
+                        let raw_cmd = search_text.trim().to_string();
+                        el.child(
+                            div()
+                                .id("search-run-cmd-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px_3p5()
+                                .py_1()
+                                .rounded_full()
+                                .bg(if can_run_cmd {
+                                    theme.accent
+                                } else {
+                                    theme.pill_bg
+                                })
+                                .hover(move |s| {
+                                    if can_run_cmd {
+                                        s.bg(theme.accent_hover)
+                                    } else {
+                                        s.bg(theme.card_border)
+                                    }
+                                })
+                                .text_color(if can_run_cmd {
+                                    rgb(0xffffff)
+                                } else {
+                                    theme.text_muted
+                                })
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.execute_slash_command(&raw_cmd, true, window, cx);
+                                }))
+                                .child("Run"),
+                        )
+                    })
                     .when(is_uri, |el| {
                         let uri = search_text.trim().to_string();
                         el.child(
@@ -188,7 +232,63 @@ impl NeonePlayApp {
                                     "Place"
                                 }),
                         )
-                    }),
+                    })
+                    // Floating Slash Command autocomplete dropdown
+                    .when(is_command && !cmd_matches.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("slash-command-palette")
+                                .occlude()
+                                .absolute()
+                                .top(px(52.0))
+                                .left_0()
+                                .right_0()
+                                .p_1p5()
+                                .rounded_xl()
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.card_border)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .children(cmd_matches.into_iter().map(|def| {
+                                    let cmd_name = def.name;
+                                    div()
+                                        .id(gpui::ElementId::Name(
+                                            format!("slash-cmd-{cmd_name}").into(),
+                                        ))
+                                        .cursor_pointer()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .hover(|s| s.bg(theme.pill_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.execute_slash_command(cmd_name, true, window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent_text)
+                                                .child(cmd_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(def.description),
+                                        )
+                                })),
+                        )
+                    })
             )
             // Right pill Action Tray
             .child(

@@ -566,6 +566,7 @@ fn rect_intersection(
 
 /// Clamp a parallel port coordinate strictly inside the straight portion of a card's side,
 /// preventing parallel offsets from ever pushing an edge anchor outside rounded corners.
+/// Returns `(clamped_x, clamped_y, actual_lane_spacing)`.
 fn clamp_port_to_side(
     base_x: f32,
     base_y: f32,
@@ -575,14 +576,15 @@ fn clamp_port_to_side(
     card_h: f32,
     parallel_slot: f32,
     parallel_total: usize,
-) -> (f32, f32) {
+) -> (f32, f32, f32) {
     const CORNER_MARGIN: f32 = 16.0;
-    let usable_span = match side {
-        EdgeSide::Top | EdgeSide::Bottom => (card_w - CORNER_MARGIN * 2.0).max(0.0),
-        EdgeSide::Left | EdgeSide::Right => (card_h - CORNER_MARGIN * 2.0).max(0.0),
+    let (usable_span, desired_spacing) = match side {
+        EdgeSide::Top | EdgeSide::Bottom => ((card_w - CORNER_MARGIN * 2.0).max(0.0), 56.0_f32),
+        EdgeSide::Left | EdgeSide::Right => ((card_h - CORNER_MARGIN * 2.0).max(0.0), 34.0_f32),
     };
     let spacing = if parallel_total > 1 && usable_span > 1.0 {
-        18.0_f32.min(usable_span / (parallel_total as f32))
+        let max_fit = usable_span / (parallel_total as f32 - 1.0);
+        desired_spacing.min(max_fit)
     } else {
         0.0
     };
@@ -594,12 +596,12 @@ fn clamp_port_to_side(
         EdgeSide::Top | EdgeSide::Bottom => {
             let min_x = card_pos.x + CORNER_MARGIN.min(card_w * 0.5);
             let max_x = card_pos.x + card_w - CORNER_MARGIN.min(card_w * 0.5);
-            (x.clamp(min_x, max_x), base_y)
+            (x.clamp(min_x, max_x), base_y, spacing)
         }
         EdgeSide::Left | EdgeSide::Right => {
             let min_y = card_pos.y + CORNER_MARGIN.min(card_h * 0.5);
             let max_y = card_pos.y + card_h - CORNER_MARGIN.min(card_h * 0.5);
-            (base_x, y.clamp(min_y, max_y))
+            (base_x, y.clamp(min_y, max_y), spacing)
         }
     }
 }
@@ -713,7 +715,7 @@ pub fn compute_edge_geometry(
     }
 
     // Clamp parallel port offsets strictly inside each card's straight edge span (world coords)
-    let (wsx, wsy) = clamp_port_to_side(
+    let (wsx, wsy, src_lane_spacing) = clamp_port_to_side(
         anchors.sx,
         anchors.sy,
         anchors.source_side,
@@ -723,7 +725,7 @@ pub fn compute_edge_geometry(
         parallel_slot,
         parallel_total,
     );
-    let (wtx, wty) = clamp_port_to_side(
+    let (wtx, wty, dst_lane_spacing) = clamp_port_to_side(
         anchors.tx,
         anchors.ty,
         anchors.target_side,
@@ -733,6 +735,7 @@ pub fn compute_edge_geometry(
         parallel_slot,
         parallel_total,
     );
+    let actual_lane_spacing = src_lane_spacing.min(dst_lane_spacing);
 
     let (snx, sny) = anchors.source_side.normal();
     let (tnx, tny) = anchors.target_side.normal();
@@ -796,16 +799,26 @@ pub fn compute_edge_geometry(
     let forward_clearance = shaft_dx * ux + shaft_dy * uy;
     let needs_detour = anchors.cards_overlap || forward_clearance < 2.0 * zoom;
 
+    let is_primarily_horizontal = shaft_dx.abs() >= shaft_dy.abs();
+    // Canonical direction-independent lane axis so A->B and B->A separate cleanly instead of crossing:
+    // horizontal edges separate vertically (+Y), vertical edges separate horizontally (+X).
+    let (lane_axis_x, lane_axis_y) = if is_primarily_horizontal {
+        (0.0_f32, 1.0_f32)
+    } else {
+        (1.0_f32, 0.0_f32)
+    };
+
     let (ctrl1, ctrl2) = if needs_detour {
         let reach = (48.0 * zoom).max(dist * 0.45).min(140.0 * zoom);
-        // Perpendicular bow direction for overlapping/coincident cards so the arc arches visibly clear
-        let (arc_x, arc_y) = if parallel_slot.abs() > 1e-3 {
-            let s = parallel_slot.signum();
-            (-uy * s * 28.0 * zoom, ux * s * 28.0 * zoom)
+        let bow_mag = if parallel_slot.abs() > 1e-3 {
+            parallel_slot * 36.0 * zoom
         } else {
-            (-uy * 20.0 * zoom, ux * 20.0 * zoom)
+            -20.0 * zoom
         };
-        let c1 = (p0.0 + snx * reach + arc_x, p0.1 + sny * reach + arc_y);
+        let c1 = (
+            p0.0 + snx * reach + lane_axis_x * bow_mag,
+            p0.1 + sny * reach + lane_axis_y * bow_mag,
+        );
         // Strictly behind line_end along -u (= target outward normal) so arrival tangent == u!
         let c2 = (line_end.0 - ux * reach, line_end.1 - uy * reach);
         (c1, c2)
@@ -815,25 +828,44 @@ pub fn compute_edge_geometry(
         let max_handle = (shaft_dist * 0.45).max(1.0 * zoom);
         let handle = (shaft_dist * 0.42).clamp((24.0 * zoom).min(max_handle), 140.0 * zoom);
         let handle_end = handle.min(forward_clearance.max(1.0 * zoom));
-        let (perp_x, perp_y) = if shaft_dist > 1e-3 {
-            (-shaft_dy / shaft_dist, shaft_dx / shaft_dist)
+        // When parallel ports already have generous separation (>= 32px), keep shafts cleanly
+        // parallel; if squeezed on crowded cards, fan curves outward along the canonical lane axis.
+        let squeeze_gap = if parallel_total > 1 {
+            (32.0 - actual_lane_spacing).max(0.0)
         } else {
-            (0.0, 0.0)
+            0.0
         };
-        // Gentle mid-curve bow on ctrl1 for parallel edges without disturbing perpendicular arrow entry
-        let bow = parallel_slot * (18.0 * zoom).min(shaft_dist * 0.25);
+        let bow = if squeeze_gap > 0.5 && parallel_slot.abs() > 1e-3 {
+            parallel_slot * (squeeze_gap * 1.15 * zoom).min(shaft_dist * 0.3)
+        } else {
+            0.0
+        };
         let c1 = (
-            p0.0 + snx * handle + perp_x * bow,
-            p0.1 + sny * handle + perp_y * bow,
+            p0.0 + snx * handle + lane_axis_x * bow,
+            p0.1 + sny * handle + lane_axis_y * bow,
         );
         let c2 = (line_end.0 - ux * handle_end, line_end.1 - uy * handle_end);
         (c1, c2)
     };
 
-    // Exact cubic Bézier midpoint at t = 0.5: 0.125*P0 + 0.375*P1 + 0.375*P2 + 0.125*P3
+    // For primarily vertical parallel edges, stagger label t in canonical world-Y order
+    // (accounting for up vs down shaft direction) so wide horizontal pills sit neatly one above the other.
+    let label_t: f32 = if parallel_total > 1 && !is_primarily_horizontal {
+        let dir_sign = if shaft_dy >= 0.0 { 1.0 } else { -1.0 };
+        (0.5 + parallel_slot * dir_sign * 0.24).clamp(0.28, 0.72)
+    } else {
+        0.5
+    };
+    let mt = 1.0 - label_t;
     let label_pos = (
-        0.125 * p0.0 + 0.375 * ctrl1.0 + 0.375 * ctrl2.0 + 0.125 * line_end.0,
-        0.125 * p0.1 + 0.375 * ctrl1.1 + 0.375 * ctrl2.1 + 0.125 * line_end.1,
+        mt * mt * mt * p0.0
+            + 3.0 * mt * mt * label_t * ctrl1.0
+            + 3.0 * mt * label_t * label_t * ctrl2.0
+            + label_t * label_t * label_t * line_end.0,
+        mt * mt * mt * p0.1
+            + 3.0 * mt * mt * label_t * ctrl1.1
+            + 3.0 * mt * label_t * label_t * ctrl2.1
+            + label_t * label_t * label_t * line_end.1,
     );
 
     let cull_bounds = build_cull_bounds(
@@ -855,6 +887,543 @@ pub fn compute_edge_geometry(
         dot_radius,
         cull_bounds,
     }
+}
+
+/// Minimum horizontal & vertical clearances enforced by `/layout` between any two cards
+/// so cards never touch and connecting arrows + label pills stay easy to read.
+pub const LAYOUT_MIN_GAP_X: f32 = 110.0;
+pub const LAYOUT_MIN_GAP_Y: f32 = 72.0;
+
+/// Built-in top-bar slash commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashCommand {
+    ExpandFull,
+    Layout,
+    Collapse,
+    Fit,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SlashCommandDef {
+    pub command: SlashCommand,
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
+    SlashCommandDef {
+        command: SlashCommand::ExpandFull,
+        name: "/expand-full",
+        description: "Expand all cards on the canvas to full detail",
+    },
+    SlashCommandDef {
+        command: SlashCommand::Layout,
+        name: "/layout",
+        description: "Auto-arrange cards for minimal edge distance and crossings",
+    },
+    SlashCommandDef {
+        command: SlashCommand::Collapse,
+        name: "/collapse",
+        description: "Collapse all cards on the canvas to compact headers",
+    },
+    SlashCommandDef {
+        command: SlashCommand::Fit,
+        name: "/fit",
+        description: "Fit and center all cards in the viewport",
+    },
+];
+
+/// Return matching slash commands for a raw top-bar input starting with `/`.
+pub fn matching_slash_commands(raw: &str) -> Vec<SlashCommandDef> {
+    let q = raw.trim().to_lowercase();
+    if !q.starts_with('/') {
+        return Vec::new();
+    }
+    if q == "/" {
+        return SLASH_COMMANDS.to_vec();
+    }
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|def| def.name.starts_with(&q) || def.name.contains(&q[1..]))
+        .collect()
+}
+
+/// Resolve a slash command string by exact name or unique prefix match.
+pub fn resolve_slash_command(raw: &str) -> Option<SlashCommand> {
+    let q = raw.trim().to_lowercase();
+    if !q.starts_with('/') {
+        return None;
+    }
+    if let Some(exact) = SLASH_COMMANDS.iter().find(|def| def.name == q) {
+        return Some(exact.command);
+    }
+    let prefix_matches: Vec<_> = SLASH_COMMANDS
+        .iter()
+        .filter(|def| def.name.starts_with(&q))
+        .collect();
+    if prefix_matches.len() == 1 {
+        return Some(prefix_matches[0].command);
+    }
+    None
+}
+
+fn segments_properly_intersect(
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    d: (f32, f32),
+) -> bool {
+    let cross = |o: (f32, f32), p: (f32, f32), q: (f32, f32)| -> f32 {
+        (p.0 - o.0) * (q.1 - o.1) - (p.1 - o.1) * (q.0 - o.0)
+    };
+    let d1 = cross(a, b, c);
+    let d2 = cross(a, b, d);
+    let d3 = cross(c, d, a);
+    let d4 = cross(c, d, b);
+    const EPS: f32 = 1e-3;
+    ((d1 > EPS && d2 < -EPS) || (d1 < -EPS && d2 > EPS))
+        && ((d3 > EPS && d4 < -EPS) || (d3 < -EPS && d4 > EPS))
+}
+
+fn evaluate_component_layout(
+    positions: &[CanvasPoint],
+    heights: &[f32],
+    undirected_edges: &[(usize, usize)],
+) -> (usize, f32) {
+    let centers: Vec<(f32, f32)> = positions
+        .iter()
+        .zip(heights.iter())
+        .map(|(p, &h)| (p.x + CARD_WIDTH * 0.5, p.y + h * 0.5))
+        .collect();
+
+    let mut total_dist = 0.0_f32;
+    for &(u, v) in undirected_edges {
+        let dx = centers[v].0 - centers[u].0;
+        let dy = centers[v].1 - centers[u].1;
+        total_dist += (dx * dx + dy * dy).sqrt();
+    }
+
+    let mut crossings = 0usize;
+    for i in 0..undirected_edges.len() {
+        let (a, b) = undirected_edges[i];
+        for &(c, d) in &undirected_edges[(i + 1)..] {
+            if a == c || a == d || b == c || b == d {
+                continue;
+            }
+            if segments_properly_intersect(centers[a], centers[b], centers[c], centers[d]) {
+                crossings += 1;
+            }
+        }
+    }
+    (crossings, total_dist)
+}
+
+/// Iteratively separate all overlapping/too-close card rectangles using minimum-translation-vector
+/// pushes so every pair maintains at least `LAYOUT_MIN_GAP_X` horizontally or `LAYOUT_MIN_GAP_Y` vertically.
+fn resolve_card_overlaps(positions: &mut [CanvasPoint], heights: &[f32], max_iters: usize) {
+    let n = positions.len();
+    if n < 2 {
+        return;
+    }
+    for _ in 0..max_iters {
+        let mut any_overlap = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let cix = positions[i].x + CARD_WIDTH * 0.5;
+                let ciy = positions[i].y + heights[i] * 0.5;
+                let cjx = positions[j].x + CARD_WIDTH * 0.5;
+                let cjy = positions[j].y + heights[j] * 0.5;
+
+                let req_dx = CARD_WIDTH + LAYOUT_MIN_GAP_X;
+                let req_dy = (heights[i] + heights[j]) * 0.5 + LAYOUT_MIN_GAP_Y;
+
+                let dx = cjx - cix;
+                let dy = cjy - ciy;
+                let overlap_x = req_dx - dx.abs();
+                let overlap_y = req_dy - dy.abs();
+
+                if overlap_x > 0.01 && overlap_y > 0.01 {
+                    any_overlap = true;
+                    if overlap_x < overlap_y {
+                        let push = (overlap_x * 0.5) + 0.5;
+                        let dir = if dx >= 0.0 { 1.0 } else { -1.0 };
+                        positions[i].x -= dir * push;
+                        positions[j].x += dir * push;
+                    } else {
+                        let push = (overlap_y * 0.5) + 0.5;
+                        let dir = if dy >= 0.0 { 1.0 } else { -1.0 };
+                        positions[i].y -= dir * push;
+                        positions[j].y += dir * push;
+                    }
+                }
+            }
+        }
+        if !any_overlap {
+            break;
+        }
+    }
+}
+
+/// Compute an optimal, non-overlapping graph layout for all cards on the canvas:
+/// 1. Splits into connected components.
+/// 2. Builds pseudo-peripheral layered ordering with barycenter + adjacent-swap crossing minimization.
+/// 3. Refines with exact segment-crossing & total-edge-distance 2-opt swaps.
+/// 4. Compacts connected cards toward neighbor centroids while enforcing minimum clearance and
+///    refusing any step that increases edge crossings.
+/// 5. Shelf-packs multiple components cleanly without overlap.
+pub fn compute_optimal_layout(
+    nodes: &HashMap<String, LoNodeState>,
+    edges: &[CanvasEdge],
+    measured_heights: &HashMap<String, f32>,
+    adding_on_card: Option<&str>,
+) -> HashMap<String, CanvasPoint> {
+    if nodes.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut uris: Vec<String> = nodes.keys().cloned().collect();
+    uris.sort();
+    let n_total = uris.len();
+    let uri_to_idx: HashMap<&str, usize> = uris
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (u.as_str(), i))
+        .collect();
+
+    let all_heights: Vec<f32> = uris
+        .iter()
+        .map(|u| {
+            let node = &nodes[u];
+            let is_adding = adding_on_card == Some(u.as_str());
+            measured_heights
+                .get(u)
+                .copied()
+                .unwrap_or_else(|| node.estimated_card_height(is_adding))
+                .max(104.0)
+        })
+        .collect();
+
+    // Build deduplicated undirected adjacency list
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_total];
+    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    for e in edges {
+        let (Some(&u), Some(&v)) = (
+            uri_to_idx.get(e.source.as_str()),
+            uri_to_idx.get(e.target.as_str()),
+        ) else {
+            continue;
+        };
+        if u == v {
+            continue;
+        }
+        let pair = if u < v { (u, v) } else { (v, u) };
+        if edge_set.insert(pair) {
+            adj[u].push(v);
+            adj[v].push(u);
+        }
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+    }
+
+    // Find connected components
+    let mut visited = vec![false; n_total];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for start in 0..n_total {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited[start] = true;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        components.push(comp);
+    }
+    // Place largest connected components first
+    components.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+
+    // Layout each component independently, then shelf-pack
+    let mut comp_results: Vec<(Vec<(usize, CanvasPoint)>, f32, f32)> = Vec::new();
+
+    for comp in components {
+        let m = comp.len();
+        let local_heights: Vec<f32> = comp.iter().map(|&g| all_heights[g]).collect();
+        if m == 1 {
+            comp_results.push((
+                vec![(comp[0], CanvasPoint { x: 0.0, y: 0.0 })],
+                CARD_WIDTH,
+                local_heights[0],
+            ));
+            continue;
+        }
+
+        let mut g2l: HashMap<usize, usize> = HashMap::with_capacity(m);
+        for (li, &gi) in comp.iter().enumerate() {
+            g2l.insert(gi, li);
+        }
+        let mut local_adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+        let mut local_edges: Vec<(usize, usize)> = Vec::new();
+        for (li, &gi) in comp.iter().enumerate() {
+            for &gj in &adj[gi] {
+                if let Some(&lj) = g2l.get(&gj) {
+                    local_adj[li].push(lj);
+                    if li < lj {
+                        local_edges.push((li, lj));
+                    }
+                }
+            }
+        }
+
+        // Double-BFS to find a pseudo-peripheral start node so layers span the graph diameter cleanly
+        let bfs_layers = |root: usize| -> Vec<usize> {
+            let mut dist = vec![usize::MAX; m];
+            let mut q = std::collections::VecDeque::new();
+            dist[root] = 0;
+            q.push_back(root);
+            while let Some(u) = q.pop_front() {
+                for &v in &local_adj[u] {
+                    if dist[v] == usize::MAX {
+                        dist[v] = dist[u] + 1;
+                        q.push_back(v);
+                    }
+                }
+            }
+            dist
+        };
+        let min_deg_node = (0..m)
+            .min_by_key(|&i| (local_adj[i].len(), i))
+            .unwrap_or(0);
+        let d1 = bfs_layers(min_deg_node);
+        let far_node = (0..m)
+            .max_by_key(|&i| (d1[i], std::cmp::Reverse(local_adj[i].len())))
+            .unwrap_or(min_deg_node);
+        let layer_of = bfs_layers(far_node);
+        let max_layer = layer_of.iter().copied().max().unwrap_or(0);
+
+        let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];
+        for (i, &l) in layer_of.iter().enumerate() {
+            layers[l].push(i);
+        }
+
+        // Barycenter sweeps + adjacent-swap crossing minimization between consecutive layers
+        let mut pos_in_layer = vec![0usize; m];
+        let refresh_pos = |layers: &[Vec<usize>], pos_in_layer: &mut [usize]| {
+            for layer in layers {
+                for (idx, &node) in layer.iter().enumerate() {
+                    pos_in_layer[node] = idx;
+                }
+            }
+        };
+        refresh_pos(&layers, &mut pos_in_layer);
+
+        for sweep in 0..8 {
+            let forward = sweep % 2 == 0;
+            let indices: Vec<usize> = if forward {
+                (1..=max_layer).collect()
+            } else {
+                (0..max_layer).rev().collect()
+            };
+            for l in indices {
+                let ref_layer = if forward { l - 1 } else { l + 1 };
+                let mut scored: Vec<(f32, usize)> = layers[l]
+                    .iter()
+                    .map(|&u| {
+                        let mut sum = 0.0_f32;
+                        let mut cnt = 0usize;
+                        for &v in &local_adj[u] {
+                            if layer_of[v] == ref_layer {
+                                sum += pos_in_layer[v] as f32;
+                                cnt += 1;
+                            }
+                        }
+                        let bary = if cnt > 0 {
+                            sum / cnt as f32
+                        } else {
+                            pos_in_layer[u] as f32
+                        };
+                        (bary, u)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                layers[l] = scored.into_iter().map(|(_, u)| u).collect();
+                refresh_pos(&layers, &mut pos_in_layer);
+            }
+        }
+
+        // Initial layered coordinates with vertical neighbor alignment
+        let mut positions = vec![CanvasPoint { x: 0.0, y: 0.0 }; m];
+        for (l, layer) in layers.iter().enumerate() {
+            let x = l as f32 * (CARD_WIDTH + LAYOUT_MIN_GAP_X);
+            let total_h: f32 = layer.iter().map(|&u| local_heights[u]).sum::<f32>()
+                + (layer.len().saturating_sub(1) as f32) * LAYOUT_MIN_GAP_Y;
+            let desired_center_y = if l == 0 {
+                0.0
+            } else {
+                let mut sum = 0.0_f32;
+                let mut cnt = 0usize;
+                for &u in layer {
+                    for &v in &local_adj[u] {
+                        if layer_of[v] + 1 == l {
+                            sum += positions[v].y + local_heights[v] * 0.5;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 { sum / cnt as f32 } else { 0.0 }
+            };
+            let mut cur_y = desired_center_y - total_h * 0.5;
+            for &u in layer {
+                positions[u] = CanvasPoint { x, y: cur_y };
+                cur_y += local_heights[u] + LAYOUT_MIN_GAP_Y;
+            }
+        }
+        resolve_card_overlaps(&mut positions, &local_heights, 40);
+
+        let (mut best_cross, mut best_dist) =
+            evaluate_component_layout(&positions, &local_heights, &local_edges);
+
+        // 2-opt pairwise center-swap search to strictly eliminate crossings & shorten total edges
+        if m <= 40 {
+            for _pass in 0..4 {
+                let mut improved = false;
+                for i in 0..m {
+                    for j in (i + 1)..m {
+                        let mut candidate = positions.clone();
+                        let ci = (
+                            candidate[i].x + CARD_WIDTH * 0.5,
+                            candidate[i].y + local_heights[i] * 0.5,
+                        );
+                        let cj = (
+                            candidate[j].x + CARD_WIDTH * 0.5,
+                            candidate[j].y + local_heights[j] * 0.5,
+                        );
+                        candidate[i] = CanvasPoint {
+                            x: cj.0 - CARD_WIDTH * 0.5,
+                            y: cj.1 - local_heights[i] * 0.5,
+                        };
+                        candidate[j] = CanvasPoint {
+                            x: ci.0 - CARD_WIDTH * 0.5,
+                            y: ci.1 - local_heights[j] * 0.5,
+                        };
+                        resolve_card_overlaps(&mut candidate, &local_heights, 30);
+                        let (c_cross, c_dist) =
+                            evaluate_component_layout(&candidate, &local_heights, &local_edges);
+                        if c_cross < best_cross
+                            || (c_cross == best_cross && c_dist < best_dist - 1.0)
+                        {
+                            positions = candidate;
+                            best_cross = c_cross;
+                            best_dist = c_dist;
+                            improved = true;
+                        }
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+
+        // Iterative neighbor-centroid compaction with crossing guard & hard non-overlap projection
+        for _iter in 0..48 {
+            let mut candidate = positions.clone();
+            for i in 0..m {
+                if local_adj[i].is_empty() {
+                    continue;
+                }
+                let mut sum_x = 0.0_f32;
+                let mut sum_y = 0.0_f32;
+                for &v in &local_adj[i] {
+                    sum_x += positions[v].x + CARD_WIDTH * 0.5;
+                    sum_y += positions[v].y + local_heights[v] * 0.5;
+                }
+                let deg = local_adj[i].len() as f32;
+                let target_x = sum_x / deg - CARD_WIDTH * 0.5;
+                let target_y = sum_y / deg - local_heights[i] * 0.5;
+                candidate[i].x += (target_x - positions[i].x) * 0.22;
+                candidate[i].y += (target_y - positions[i].y) * 0.22;
+            }
+            resolve_card_overlaps(&mut candidate, &local_heights, 50);
+            let (c_cross, c_dist) =
+                evaluate_component_layout(&candidate, &local_heights, &local_edges);
+            if c_cross < best_cross || (c_cross == best_cross && c_dist < best_dist - 0.5) {
+                positions = candidate;
+                best_cross = c_cross;
+                best_dist = c_dist;
+            } else {
+                break;
+            }
+        }
+
+        // Final strict overlap guarantee
+        resolve_card_overlaps(&mut positions, &local_heights, 120);
+
+        // Normalize component origin to (0, 0)
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (i, p) in positions.iter().enumerate() {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x + CARD_WIDTH);
+            max_y = max_y.max(p.y + local_heights[i]);
+        }
+        let placed: Vec<(usize, CanvasPoint)> = comp
+            .iter()
+            .enumerate()
+            .map(|(li, &gi)| {
+                (
+                    gi,
+                    CanvasPoint {
+                        x: positions[li].x - min_x,
+                        y: positions[li].y - min_y,
+                    },
+                )
+            })
+            .collect();
+        comp_results.push((placed, (max_x - min_x).max(CARD_WIDTH), (max_y - min_y).max(104.0)));
+    }
+
+    // Shelf-pack multiple disconnected components cleanly
+    const COMP_GAP: f32 = 140.0;
+    const MAX_SHELF_W: f32 = 1800.0;
+    let mut out: HashMap<String, CanvasPoint> = HashMap::with_capacity(n_total);
+    let mut cur_x = 80.0_f32;
+    let mut cur_y = 120.0_f32;
+    let mut row_h = 0.0_f32;
+
+    for (placed, cw, ch) in comp_results {
+        if cur_x > 80.0 && cur_x + cw > MAX_SHELF_W {
+            cur_x = 80.0;
+            cur_y += row_h + COMP_GAP;
+            row_h = 0.0;
+        }
+        for (gi, pt) in placed {
+            out.insert(
+                uris[gi].clone(),
+                CanvasPoint {
+                    x: cur_x + pt.x,
+                    y: cur_y + pt.y,
+                },
+            );
+        }
+        cur_x += cw + COMP_GAP;
+        row_h = row_h.max(ch);
+    }
+
+    out
 }
 
 /// Export current nodes/edges/viewport to a `CanvasDocument` (compatible with legacy `nf-*.json`).
@@ -1137,4 +1706,127 @@ mod tests {
         assert_eq!(quantize_rem_size_px(0.1), 4.0);
         assert_eq!(quantize_rem_size_px(5.0), 48.0);
     }
+
+    #[test]
+    fn mutual_bidirectional_edges_render_neatly_above_each_other() {
+        // Two horizontally adjacent cards linking to each other: A -> B (slot -0.5) and B -> A (slot +0.5)
+        let a_pos = CanvasPoint { x: 0.0, y: 100.0 };
+        let b_pos = CanvasPoint { x: 520.0, y: 100.0 };
+        let h = 104.0;
+        let anchors_ab = compute_floating_edge_anchors(a_pos, CARD_WIDTH, h, b_pos, CARD_WIDTH, h);
+        let anchors_ba = compute_floating_edge_anchors(b_pos, CARD_WIDTH, h, a_pos, CARD_WIDTH, h);
+
+        let geom_ab = compute_edge_geometry(anchors_ab, CanvasViewport::default(), -0.5, 2);
+        let geom_ba = compute_edge_geometry(anchors_ba, CanvasViewport::default(), 0.5, 2);
+
+        // Arrows must sit neatly above each other (at least 30px vertical separation, never coinciding)
+        assert!(
+            geom_ab.p0.1 + 30.0 <= geom_ba.tip.1,
+            "A->B ({}) and B->A ({}) should sit neatly above each other",
+            geom_ab.p0.1,
+            geom_ba.tip.1
+        );
+        assert!(
+            (geom_ba.label_pos.1 - geom_ab.label_pos.1).abs() >= 30.0,
+            "Bidirectional label pills must not overlap: ab={}, ba={}",
+            geom_ab.label_pos.1,
+            geom_ba.label_pos.1
+        );
+
+        // Vertically aligned mutual links: A above B
+        let v_a = CanvasPoint { x: 100.0, y: 0.0 };
+        let v_b = CanvasPoint { x: 100.0, y: 260.0 };
+        let v_ab = compute_floating_edge_anchors(v_a, CARD_WIDTH, h, v_b, CARD_WIDTH, h);
+        let v_ba = compute_floating_edge_anchors(v_b, CARD_WIDTH, h, v_a, CARD_WIDTH, h);
+        let vg_ab = compute_edge_geometry(v_ab, CanvasViewport::default(), -0.5, 2);
+        let vg_ba = compute_edge_geometry(v_ba, CanvasViewport::default(), 0.5, 2);
+        assert!(
+            (vg_ba.p0.0 - vg_ab.tip.0).abs() >= 48.0,
+            "Vertical mutual arrows must separate horizontally"
+        );
+        assert!(
+            (vg_ba.label_pos.1 - vg_ab.label_pos.1).abs() >= 12.0,
+            "Vertical mutual label pills must stagger vertically"
+        );
+    }
+
+    #[test]
+    fn optimal_layout_eliminates_crossings_and_prevents_overlaps() {
+        let mut nodes = HashMap::new();
+        // Start with overlapping & twisted positions for a 4-cycle + extra branch
+        let uris = [
+            "http://ex/lo/a",
+            "http://ex/lo/b",
+            "http://ex/lo/c",
+            "http://ex/lo/d",
+            "http://ex/lo/e",
+        ];
+        for (i, u) in uris.iter().enumerate() {
+            let mut n = LoNodeState::new((*u).to_string(), CanvasPoint { x: (i as f32) * 10.0, y: 0.0 });
+            if i == 0 {
+                n.expansion = ExpansionState::Expanded; // 500px tall card
+            }
+            nodes.insert((*u).to_string(), n);
+        }
+        let mk_edge = |s: &str, t: &str| CanvasEdge {
+            id: format!("{s}->{t}"),
+            source: s.to_string(),
+            target: t.to_string(),
+            label: Some("link".into()),
+            predicate_iri: None,
+        };
+        let edges = vec![
+            mk_edge(uris[0], uris[1]),
+            mk_edge(uris[1], uris[2]),
+            mk_edge(uris[2], uris[3]),
+            mk_edge(uris[3], uris[0]),
+            mk_edge(uris[0], uris[4]),
+        ];
+
+        let heights: HashMap<String, f32> = nodes
+            .iter()
+            .map(|(u, n)| (u.clone(), n.estimated_card_height(false)))
+            .collect();
+        let laid_out = compute_optimal_layout(&nodes, &edges, &heights, None);
+        assert_eq!(laid_out.len(), uris.len());
+
+        // Verify strict minimum clearance between every pair of cards
+        for i in 0..uris.len() {
+            for j in (i + 1)..uris.len() {
+                let pi = laid_out[uris[i]];
+                let pj = laid_out[uris[j]];
+                let hi = heights[uris[i]];
+                let hj = heights[uris[j]];
+                let dx = ((pj.x + CARD_WIDTH * 0.5) - (pi.x + CARD_WIDTH * 0.5)).abs();
+                let dy = ((pj.y + hj * 0.5) - (pi.y + hi * 0.5)).abs();
+                let clear_x = dx >= CARD_WIDTH + LAYOUT_MIN_GAP_X - 1.5;
+                let clear_y = dy >= (hi + hj) * 0.5 + LAYOUT_MIN_GAP_Y - 1.5;
+                assert!(
+                    clear_x || clear_y,
+                    "Cards {} and {} are too close: dx={dx}, dy={dy}",
+                    uris[i],
+                    uris[j]
+                );
+            }
+        }
+
+        // Verify zero crossings for this planar graph
+        let pos_vec: Vec<CanvasPoint> = uris.iter().map(|u| laid_out[*u]).collect();
+        let h_vec: Vec<f32> = uris.iter().map(|u| heights[*u]).collect();
+        let u_edges = vec![(0, 1), (1, 2), (2, 3), (0, 3), (0, 4)];
+        let (crossings, _) = evaluate_component_layout(&pos_vec, &h_vec, &u_edges);
+        assert_eq!(crossings, 0, "Expected 0 crossings for planar graph");
+    }
+
+    #[test]
+    fn slash_command_matching_handles_exact_and_prefix() {
+        assert_eq!(resolve_slash_command("/expand-full"), Some(SlashCommand::ExpandFull));
+        assert_eq!(resolve_slash_command(" /LAYOUT "), Some(SlashCommand::Layout));
+        assert_eq!(resolve_slash_command("/exp"), Some(SlashCommand::ExpandFull));
+        assert_eq!(resolve_slash_command("/lay"), Some(SlashCommand::Layout));
+        assert_eq!(resolve_slash_command("/unknown"), None);
+        assert_eq!(matching_slash_commands("/").len(), SLASH_COMMANDS.len());
+        assert_eq!(matching_slash_commands("/lay").len(), 1);
+    }
+
 }

@@ -31,8 +31,9 @@ use uuid::Uuid;
 
 use crate::state::{
     CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState, LoNodeState, MenuTab,
-    ToastMessage, WorkflowSubTab, parse_notification_timeout_secs, sanitize_viewport,
-    short_iri_name, short_uri_tail,
+    SlashCommand, ToastMessage, WorkflowSubTab, compute_optimal_layout, fit_viewport_to_nodes,
+    parse_notification_timeout_secs, resolve_slash_command, sanitize_viewport, short_iri_name,
+    short_uri_tail,
 };
 use crate::text_input::SimpleTextInput;
 use crate::theme::{Theme, transition_200ms};
@@ -177,8 +178,47 @@ impl NeonePlayApp {
 
         let client = OneRecordClient::new(token_mgr);
 
+        let search_app_weak = cx.weak_entity();
         let search_input = cx.new(|cx| {
-            SimpleTextInput::new("Search or paste ONE Record URI...", false, cx).borderless()
+            let mut inp = SimpleTextInput::new(
+                "Search, paste ONE Record URI, or type /command...",
+                false,
+                cx,
+            )
+            .borderless();
+            inp.on_submit = Some(Box::new(move |val, window, cx| {
+                let raw = val.trim().to_string();
+                if raw.starts_with('/') {
+                    let _ = search_app_weak.update(cx, |app, cx| {
+                        app.execute_slash_command(&raw, false, window, cx);
+                        // Defer clearing search_input so we never re-entrantly borrow it inside handle_key_down
+                        cx.spawn(async move |this, cx| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.search_input.update(cx, |i, cx| i.set_value("", cx));
+                            });
+                        })
+                        .detach();
+                    });
+                } else if is_valid_http_url(&raw) {
+                    let _ = search_app_weak.update(cx, |app, cx| {
+                        let pos = CanvasPoint {
+                            x: (200.0 - app.viewport.x) / app.viewport.zoom
+                                + (app.nodes.len() as f32) * 32.0,
+                            y: (140.0 - app.viewport.y) / app.viewport.zoom
+                                + (app.nodes.len() as f32) * 24.0,
+                        };
+                        app.add_and_fetch_lo(raw.clone(), pos, cx);
+                        app.add_node_mode = false;
+                        cx.spawn(async move |this, cx| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.search_input.update(cx, |i, cx| i.set_value("", cx));
+                            });
+                        })
+                        .detach();
+                    });
+                }
+            }));
+            inp
         });
         let proxy_default = config.proxy_url.clone().unwrap_or_default();
         let notif_timeout_default = config.notification_timeout_secs.max(1).to_string();
@@ -462,6 +502,7 @@ impl NeonePlayApp {
             Err(msg) => self.show_toast(msg, true, cx),
         }
     }
+
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.config.dark_mode = !self.config.dark_mode;
@@ -1828,6 +1869,154 @@ impl NeonePlayApp {
         self.persist_config();
         self.show_toast("Canvas cleared", false, cx);
         cx.notify();
+    }
+
+    /// Expand every card currently on the canvas to `ExpansionState::Expanded`.
+    pub fn expand_all_cards_full(&mut self, cx: &mut Context<Self>) {
+        if self.nodes.is_empty() {
+            self.show_toast("No cards on canvas to expand", false, cx);
+            return;
+        }
+        let mut changed = 0usize;
+        let uris: Vec<String> = self.nodes.keys().cloned().collect();
+        for uri in &uris {
+            if let Some(n) = self.nodes.get_mut(uri)
+                && n.expansion != ExpansionState::Expanded
+            {
+                n.prev_body_height = match n.expansion {
+                    ExpansionState::Closed => 0.0,
+                    ExpansionState::Folded => 260.0,
+                    ExpansionState::Expanded => 440.0,
+                };
+                n.expansion = ExpansionState::Expanded;
+                n.expand_anim_seq = n.expand_anim_seq.wrapping_add(1);
+                changed += 1;
+            }
+            self.invalidate_card_height(uri);
+        }
+        let total = self.nodes.len();
+        if changed > 0 {
+            self.show_toast(
+                format!("Expanded {changed} card(s) to full detail ({total} total)"),
+                false,
+                cx,
+            );
+        } else {
+            self.show_toast(format!("All {total} card(s) are already fully expanded"), false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Collapse every card currently on the canvas to `ExpansionState::Closed`.
+    pub fn collapse_all_cards(&mut self, cx: &mut Context<Self>) {
+        if self.nodes.is_empty() {
+            self.show_toast("No cards on canvas to collapse", false, cx);
+            return;
+        }
+        let uris: Vec<String> = self.nodes.keys().cloned().collect();
+        for uri in &uris {
+            if let Some(n) = self.nodes.get_mut(uri)
+                && n.expansion != ExpansionState::Closed
+            {
+                n.prev_body_height = match n.expansion {
+                    ExpansionState::Closed => 0.0,
+                    ExpansionState::Folded => 260.0,
+                    ExpansionState::Expanded => 440.0,
+                };
+                n.expansion = ExpansionState::Closed;
+                n.expand_anim_seq = n.expand_anim_seq.wrapping_add(1);
+            }
+            self.invalidate_card_height(uri);
+        }
+        self.card_editor.adding_on_card = None;
+        self.card_editor.editing_row = None;
+        self.show_toast(format!("Collapsed {} card(s)", self.nodes.len()), false, cx);
+        cx.notify();
+    }
+
+    /// Fit and center all canvas cards into the current window viewport.
+    pub fn fit_canvas_to_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nodes.is_empty() {
+            self.show_toast("No cards on canvas to fit", false, cx);
+            return;
+        }
+        let vp_sz = window.viewport_size();
+        let vw: f32 = vp_sz.width.into();
+        let vh: f32 = vp_sz.height.into();
+        let next_vp = {
+            let heights = self.measured_card_heights.borrow();
+            fit_viewport_to_nodes(
+                &self.nodes,
+                &heights,
+                self.card_editor.adding_on_card.as_deref(),
+                vw,
+                vh,
+            )
+        };
+        self.viewport = next_vp;
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// Auto-arrange all cards on the canvas for minimal total edge distance,
+    /// minimal edge crossings, and clean non-overlapping spacing, then fit the viewport.
+    pub fn auto_layout_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nodes.is_empty() {
+            self.show_toast("No cards on canvas to lay out", false, cx);
+            return;
+        }
+        let new_positions = {
+            let heights = self.measured_card_heights.borrow();
+            compute_optimal_layout(
+                &self.nodes,
+                &self.edges,
+                &heights,
+                self.card_editor.adding_on_card.as_deref(),
+            )
+        };
+        for (uri, pos) in new_positions {
+            if let Some(node) = self.nodes.get_mut(&uri) {
+                node.position = pos;
+            }
+        }
+        self.fit_canvas_to_viewport(window, cx);
+        self.show_toast(
+            format!("Auto-laid out {} card(s)", self.nodes.len()),
+            false,
+            cx,
+        );
+    }
+
+    /// Execute a top-bar slash command (e.g. `/expand-full`, `/layout`).
+    pub fn execute_slash_command(
+        &mut self,
+        raw: &str,
+        clear_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = resolve_slash_command(raw) else {
+            self.show_toast(
+                format!(
+                    "Unknown command '{}' — try /expand-full, /layout, /collapse, or /fit",
+                    raw.trim()
+                ),
+                true,
+                cx,
+            );
+            return;
+        };
+        if clear_input {
+            self.search_input
+                .update(cx, |inp, cx| inp.set_value("", cx));
+        }
+        self.add_node_mode = false;
+        match cmd {
+            SlashCommand::ExpandFull => self.expand_all_cards_full(cx),
+            SlashCommand::Layout => self.auto_layout_canvas(window, cx),
+            SlashCommand::Collapse => self.collapse_all_cards(cx),
+            SlashCommand::Fit => self.fit_canvas_to_viewport(window, cx),
+        }
     }
 
     pub fn load_canvas_document(&mut self, doc: CanvasDocument, cx: &mut Context<Self>) {

@@ -185,7 +185,9 @@ impl NeonePlayApp {
         } else {
             self.search_input.read(cx).text().trim().to_lowercase()
         };
-        let filter_active = !search_filter.is_empty() && !is_valid_http_url(&search_filter);
+        let filter_active = !search_filter.is_empty()
+            && !search_filter.starts_with('/')
+            && !is_valid_http_url(&search_filter);
         let selected_lo_uri = self.hub.selected_lo_uri.as_deref();
 
         // Group parallel / bidirectional edges between the same unordered pair of cards
@@ -221,13 +223,9 @@ impl NeonePlayApp {
                 let idx = *pair_seen.entry(pair).or_insert(0);
                 pair_seen.insert(pair, idx + 1);
                 let parallel_slot = if total > 1 {
-                    let raw = idx as f32 - (total as f32 - 1.0) * 0.5;
-                    // Flip sign for reverse direction so A->B and B->A separate symmetrically
-                    if edge.source <= edge.target {
-                        raw
-                    } else {
-                        -raw
-                    }
+                    // Canonical world-space lane index (no sign flip!) so mutual A->B and B->A
+                    // arrows sit neatly parallel / stacked above each other instead of coinciding.
+                    idx as f32 - (total as f32 - 1.0) * 0.5
                 } else {
                     0.0
                 };
