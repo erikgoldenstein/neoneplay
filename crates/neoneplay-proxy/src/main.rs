@@ -1,11 +1,12 @@
 use axum::{
     Router,
     body::Body,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::any,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tower_http::cors::{Any, CorsLayer};
@@ -41,13 +42,18 @@ const FORWARD_RESP_HEADERS: &[&str] = &[
 async fn proxy_handler(
     State(state): State<ProxyState>,
     method: Method,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let Some(target_raw) = headers.get("x-target-url").and_then(|v| v.to_str().ok()) else {
+    let Some(target_raw) = headers
+        .get("x-target-url")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| query.get("url").map(String::as_str))
+    else {
         return (
             StatusCode::BAD_REQUEST,
-            "Missing X-Target-URL header for NE:ONE Play proxy",
+            "Missing target URL (provide X-Target-URL header or ?url=... query parameter)",
         )
             .into_response();
     };

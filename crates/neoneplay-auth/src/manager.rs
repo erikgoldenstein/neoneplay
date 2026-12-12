@@ -551,6 +551,16 @@ impl TokenManager {
         entry.token_state = state;
     }
 
+    fn build_proxy_url(proxy_base: &str, target_url: &str) -> String {
+        let base = format!("{}/proxy", proxy_base.trim_end_matches('/'));
+        if let Ok(mut parsed) = Url::parse(&base) {
+            parsed.query_pairs_mut().append_pair("url", target_url);
+            parsed.to_string()
+        } else {
+            base
+        }
+    }
+
     async fn send_get(&self, target_url: &str, use_proxy: bool) -> Result<reqwest::Response, AuthError> {
         let proxy = if use_proxy {
             self.proxy_url.read().unwrap().clone()
@@ -558,7 +568,7 @@ impl TokenManager {
             None
         };
         if let Some(proxy_base) = proxy {
-            let proxy_ep = format!("{}/proxy", proxy_base.trim_end_matches('/'));
+            let proxy_ep = Self::build_proxy_url(&proxy_base, target_url);
             Ok(self
                 .http
                 .get(proxy_ep)
@@ -582,7 +592,7 @@ impl TokenManager {
             None
         };
         let req = if let Some(proxy_base) = proxy {
-            let proxy_ep = format!("{}/proxy", proxy_base.trim_end_matches('/'));
+            let proxy_ep = Self::build_proxy_url(&proxy_base, token_url);
             self.http
                 .post(proxy_ep)
                 .header("X-Target-URL", token_url)

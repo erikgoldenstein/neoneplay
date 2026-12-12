@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::state::{
     CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState, LoNodeState, MenuTab,
     ToastMessage, WorkflowSubTab, parse_notification_timeout_secs, sanitize_viewport,
-    short_iri_name,
+    short_iri_name, short_uri_tail,
 };
 use crate::text_input::SimpleTextInput;
 use crate::theme::{Theme, transition_200ms};
@@ -946,7 +946,7 @@ impl NeonePlayApp {
     }
 
     pub fn fetch_lo(&mut self, uri: String, at_timestamp: Option<String>, cx: &mut Context<Self>) {
-        self.fetch_lo_with_source(uri, at_timestamp, HistorySource::ManualReload, cx);
+        self.fetch_lo_inner(uri, at_timestamp, HistorySource::ManualReload, false, cx);
     }
 
     pub fn fetch_lo_with_source(
@@ -954,6 +954,17 @@ impl NeonePlayApp {
         uri: String,
         at_timestamp: Option<String>,
         source: HistorySource,
+        cx: &mut Context<Self>,
+    ) {
+        self.fetch_lo_inner(uri, at_timestamp, source, false, cx);
+    }
+
+    fn fetch_lo_inner(
+        &mut self,
+        uri: String,
+        at_timestamp: Option<String>,
+        source: HistorySource,
+        prune_on_404: bool,
         cx: &mut Context<Self>,
     ) {
         if let Some(node) = self.nodes.get_mut(&uri) {
@@ -974,6 +985,9 @@ impl NeonePlayApp {
 
             let _ = this.update(cx, |app, cx| {
                 let mut new_history_entry = None;
+                let mut pruned_missing = false;
+                let mut fetch_err_toast: Option<String> = None;
+
                 if let Some(node) = app.nodes.get_mut(&uri) {
                     node.loading = false;
                     match res {
@@ -1029,11 +1043,41 @@ impl NeonePlayApp {
                             node.error = None;
                         }
                         Err(e) => {
-                            node.error = Some(e.to_string());
+                            let is_404 = matches!(
+                                &e,
+                                neoneplay_core::ClientError::Api(api_err)
+                                    if api_err.status_code == 404
+                            );
+                            if prune_on_404 && is_404 && node.response.is_none() {
+                                pruned_missing = true;
+                            } else {
+                                node.error = Some(e.to_string());
+                                if source == HistorySource::ManualReload {
+                                    fetch_err_toast = Some(format!(
+                                        "Failed to load '{}': {e}",
+                                        short_uri_tail(&uri)
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
+                if pruned_missing {
+                    app.remove_node(&uri, cx);
+                    app.show_toast(
+                        format!(
+                            "Removed missing object '{}' from saved canvas (404 Not Found)",
+                            short_uri_tail(&uri)
+                        ),
+                        false,
+                        cx,
+                    );
+                    return;
+                }
                 app.invalidate_card_height(&uri);
+                if let Some(err_msg) = fetch_err_toast {
+                    app.show_toast(err_msg, true, cx);
+                }
                 if let Some(entry) = new_history_entry {
                     let count = entry.diffs.len();
                     let lo_type = entry.lo_type.clone();
@@ -1753,6 +1797,19 @@ impl NeonePlayApp {
         .detach();
     }
 
+    pub fn clear_canvas(&mut self, cx: &mut Context<Self>) {
+        self.nodes.clear();
+        self.edges.clear();
+        self.measured_card_heights.borrow_mut().clear();
+        self.hub.selected_nodes.clear();
+        self.hub.selected_lo_uri = None;
+        self.card_editor.adding_on_card = None;
+        self.card_editor.editing_row = None;
+        self.persist_config();
+        self.show_toast("Canvas cleared", false, cx);
+        cx.notify();
+    }
+
     pub fn load_canvas_document(&mut self, doc: CanvasDocument, cx: &mut Context<Self>) {
         self.nodes.clear();
         self.measured_card_heights.borrow_mut().clear();
@@ -1774,7 +1831,7 @@ impl NeonePlayApp {
             let mut state = LoNodeState::new(uri.clone(), node.position);
             state.z_index = z;
             self.nodes.insert(uri.clone(), state);
-            self.fetch_lo(uri, None, cx);
+            self.fetch_lo_inner(uri, None, HistorySource::ManualReload, true, cx);
         }
 
         for edge in doc.edges {

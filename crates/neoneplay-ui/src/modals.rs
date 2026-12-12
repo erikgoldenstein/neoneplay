@@ -1720,27 +1720,39 @@ impl NeonePlayApp {
                         "Export or import canvas layouts (compatible with legacy nf-*.json files).",
                     ))
                     .child(
-                        div().flex().gap_2().child(button(
-                            "export-network-btn",
-                            "Copy Network JSON to Clipboard",
-                            ButtonVariant::Secondary,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                let doc = export_canvas_document(
-                                    &this.nodes,
-                                    &this.edges,
-                                    this.viewport,
-                                );
-                                if let Ok(json) = serde_json::to_string_pretty(&doc) {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(json));
-                                    this.show_toast(
-                                        "Network JSON copied to clipboard",
-                                        false,
-                                        cx,
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button(
+                                "export-network-btn",
+                                "Copy Network JSON to Clipboard",
+                                ButtonVariant::Secondary,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let doc = export_canvas_document(
+                                        &this.nodes,
+                                        &this.edges,
+                                        this.viewport,
                                     );
-                                }
-                            }),
-                        )),
+                                    if let Ok(json) = serde_json::to_string_pretty(&doc) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                        this.show_toast(
+                                            "Network JSON copied to clipboard",
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            ))
+                            .child(button(
+                                "clear-canvas-btn",
+                                "Clear Canvas",
+                                ButtonVariant::Destructive,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.clear_canvas(cx);
+                                }),
+                            )),
                     )
                     .child(field(
                         theme,

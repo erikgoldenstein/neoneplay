@@ -971,6 +971,7 @@ impl NeonePlayApp {
         let uri_edit = node.uri.clone();
         let uri_revert = node.uri.clone();
         let uri_delete = node.uri.clone();
+        let uri_delete_err = node.uri.clone();
         let uri_audit = node.uri.clone();
         let uri_history = node.uri.clone();
         let uri_history_rev = node.uri.clone();
@@ -1295,7 +1296,43 @@ impl NeonePlayApp {
                                                         this.fetch_lo(uri_reload.clone(), None, cx);
                                                     }))
                                                     .child(if node.loading { "…" } else { "↻" }),
-                                            ),
+                                            )
+                                            .when(node.error.is_some(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("rm-err-{}", node.uri).into(),
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .size(r(24.0))
+                                                        .rounded_md()
+                                                        .bg(theme.danger_soft)
+                                                        .border_1()
+                                                        .border_color(theme.danger)
+                                                        .hover(|s| {
+                                                            s.bg(theme.danger)
+                                                                .text_color(rgb(0xffffff))
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(theme.danger_text)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.remove_node(
+                                                                    &uri_delete_err,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("×"),
+                                                )
+                                            }),
                                     ),
                             )
                             // Row 2: Org Name + Copyable Short ID chip

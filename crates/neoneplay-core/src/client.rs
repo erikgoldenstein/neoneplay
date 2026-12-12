@@ -10,6 +10,16 @@ use url::Url;
 
 pub const LD_JSON: &str = "application/ld+json";
 
+fn build_proxy_url(proxy_base: &str, target_url: &str) -> String {
+    let base = format!("{}/proxy", proxy_base.trim_end_matches('/'));
+    if let Ok(mut parsed) = Url::parse(&base) {
+        parsed.query_pairs_mut().append_pair("url", target_url);
+        parsed.to_string()
+    } else {
+        base
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error("HTTP error: {0}")]
@@ -91,7 +101,7 @@ impl OneRecordClient {
         };
 
         let mut req = if let Some(proxy_base) = proxy {
-            let proxy_ep = format!("{}/proxy", proxy_base.trim_end_matches('/'));
+            let proxy_ep = build_proxy_url(&proxy_base, target_url);
             self.http
                 .request(method, proxy_ep)
                 .header("X-Target-URL", target_url)
