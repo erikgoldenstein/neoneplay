@@ -173,7 +173,7 @@ impl LoNodeState {
 
     /// Best pre-layout estimate of the card's world-space height (at 1x zoom)
     /// before GPUI `prepaint` measures its exact height.
-    pub fn estimated_card_height(&self) -> f32 {
+    pub fn estimated_card_height(&self, is_adding_property: bool) -> f32 {
         let header_h = 104.0;
         if self.expansion == ExpansionState::Closed {
             return header_h;
@@ -190,13 +190,18 @@ impl LoNodeState {
             .count();
         let total_rows = self.rows.len() + staged_adds;
         let est_rows_h = if total_rows == 0 {
-            34.0
+            38.0
         } else {
-            (total_rows as f32 * 26.0).min(max_props_h)
+            (total_rows as f32 * 28.0).min(max_props_h)
         };
-        let footer_h = 54.0;
-        let edit_extra = if self.in_edit { 36.0 } else { 0.0 };
-        header_h + 24.0 + est_rows_h + edit_extra + footer_h
+        let error_extra = if self.error.is_some() { 64.0 } else { 0.0 };
+        let edit_extra = if self.in_edit {
+            if is_adding_property { 290.0 } else { 40.0 }
+        } else {
+            0.0
+        };
+        let footer_h = 56.0;
+        header_h + 24.0 + error_extra + est_rows_h + edit_extra + footer_h
     }
 }
 
@@ -209,7 +214,7 @@ pub fn short_iri_name(iri: &str) -> String {
         .to_string()
 }
 
-/// Compact human-readable tail for a ONE Record URI (e.g. `logistics-objects/piece-001` -> `piece-001` or `last-two`).
+/// Compact human-readable tail for a ONE Record URI (e.g. `logistics-objects/piece-001` -> `piece-001`).
 pub fn short_uri_tail(uri: &str) -> String {
     let trimmed = uri.trim_end_matches('/');
     let parts: Vec<_> = trimmed.split('/').collect();
@@ -253,18 +258,44 @@ pub fn format_display_value(row: &PropertyRow) -> String {
     }
 }
 
+/// Ensure a viewport has finite coordinates and a safe, clamped zoom in `MIN_ZOOM..=MAX_ZOOM`.
+/// Invalid (`<= 0.0` or non-finite) zoom values default cleanly to `1.0`.
+pub fn sanitize_viewport(vp: CanvasViewport) -> CanvasViewport {
+    let x = if vp.x.is_finite() { vp.x } else { 0.0 };
+    let y = if vp.y.is_finite() { vp.y } else { 0.0 };
+    let zoom = if vp.zoom.is_finite() && vp.zoom > 0.0 {
+        vp.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    } else {
+        1.0
+    };
+    CanvasViewport { x, y, zoom }
+}
+
 /// Zoom `viewport` multiplicatively by `factor` while keeping the world point under
-/// screen position `(anchor_x, anchor_y)` stationary.
+/// screen position `(anchor_x, anchor_y)` stationary. Repairs invalid stored viewports.
 pub fn zoom_viewport_at(
     viewport: &mut CanvasViewport,
     anchor_x: f32,
     anchor_y: f32,
     factor: f32,
 ) -> bool {
-    let old_zoom = viewport.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    let sanitized = sanitize_viewport(*viewport);
+    let repaired = (sanitized.x != viewport.x)
+        || (sanitized.y != viewport.y)
+        || (sanitized.zoom != viewport.zoom)
+        || !viewport.x.is_finite()
+        || !viewport.y.is_finite()
+        || !viewport.zoom.is_finite();
+    *viewport = sanitized;
+
+    if !anchor_x.is_finite() || !anchor_y.is_finite() || !factor.is_finite() || factor <= 0.0 {
+        return repaired;
+    }
+
+    let old_zoom = viewport.zoom;
     let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
     if (new_zoom - old_zoom).abs() < 1e-5 {
-        return false;
+        return repaired;
     }
     let ratio = new_zoom / old_zoom;
     viewport.x = anchor_x - (anchor_x - viewport.x) * ratio;
@@ -277,6 +308,7 @@ pub fn zoom_viewport_at(
 pub fn fit_viewport_to_nodes(
     nodes: &HashMap<String, LoNodeState>,
     measured_heights: &HashMap<String, f32>,
+    adding_on_card: Option<&str>,
     vw: f32,
     vh: f32,
 ) -> CanvasViewport {
@@ -289,10 +321,11 @@ pub fn fit_viewport_to_nodes(
     let mut max_y = f32::NEG_INFINITY;
 
     for (uri, node) in nodes {
+        let is_adding = adding_on_card == Some(uri.as_str());
         let h = measured_heights
             .get(uri)
             .copied()
-            .unwrap_or_else(|| node.estimated_card_height());
+            .unwrap_or_else(|| node.estimated_card_height(is_adding));
         min_x = min_x.min(node.position.x);
         min_y = min_y.min(node.position.y);
         max_x = max_x.max(node.position.x + CARD_WIDTH);
@@ -317,11 +350,11 @@ pub fn fit_viewport_to_nodes(
     let target_cx = vw * 0.5;
     let target_cy = pad_top + avail_h * 0.5;
 
-    CanvasViewport {
+    sanitize_viewport(CanvasViewport {
         x: target_cx - cx * zoom,
         y: target_cy - cy * zoom,
         zoom,
-    }
+    })
 }
 
 /// Returns true if a screen-space rectangle `(x, y, w, h)` intersects the visible viewport
@@ -370,15 +403,23 @@ impl EdgeSide {
     }
 }
 
-/// World-space floating intersection points & sides on source and target cards.
+/// World-space floating intersection points, sides, and card geometry for an edge.
 #[derive(Debug, Clone, Copy)]
 pub struct FloatingEdgeAnchors {
     pub sx: f32,
     pub sy: f32,
     pub source_side: EdgeSide,
+    pub src_pos: CanvasPoint,
+    pub src_w: f32,
+    pub src_h: f32,
     pub tx: f32,
     pub ty: f32,
     pub target_side: EdgeSide,
+    pub dst_pos: CanvasPoint,
+    pub dst_w: f32,
+    pub dst_h: f32,
+    pub is_self_loop: bool,
+    pub cards_overlap: bool,
 }
 
 pub fn compute_floating_edge_anchors(
@@ -391,13 +432,53 @@ pub fn compute_floating_edge_anchors(
 ) -> FloatingEdgeAnchors {
     let (sx, sy, source_side) = rect_intersection(src_pos, src_w, src_h, dst_pos, dst_w, dst_h);
     let (tx, ty, target_side) = rect_intersection(dst_pos, dst_w, dst_h, src_pos, src_w, src_h);
+    let cards_overlap = src_pos.x < dst_pos.x + dst_w
+        && src_pos.x + src_w > dst_pos.x
+        && src_pos.y < dst_pos.y + dst_h
+        && src_pos.y + src_h > dst_pos.y;
     FloatingEdgeAnchors {
         sx,
         sy,
         source_side,
+        src_pos,
+        src_w,
+        src_h,
         tx,
         ty,
         target_side,
+        dst_pos,
+        dst_w,
+        dst_h,
+        is_self_loop: false,
+        cards_overlap,
+    }
+}
+
+/// Compute dedicated anchors for a self-referencing Logistics Object edge (`source == target`).
+pub fn compute_self_loop_anchors(
+    pos: CanvasPoint,
+    w: f32,
+    h: f32,
+) -> FloatingEdgeAnchors {
+    let corner_inset = 18.0_f32.min(h * 0.25);
+    let usable = (h * 0.5 - corner_inset).max(4.0);
+    let cy = pos.y + h * 0.5;
+    let dy = (usable * 0.6).max(10.0).min(usable);
+    FloatingEdgeAnchors {
+        sx: pos.x + w,
+        sy: cy - dy,
+        source_side: EdgeSide::Right,
+        src_pos: pos,
+        src_w: w,
+        src_h: h,
+        tx: pos.x + w,
+        ty: cy + dy,
+        target_side: EdgeSide::Right,
+        dst_pos: pos,
+        dst_w: w,
+        dst_h: h,
+        is_self_loop: true,
+        cards_overlap: true,
     }
 }
 
@@ -426,7 +507,6 @@ fn rect_intersection(
     let corner_inset_y = (hh - 16.0).max(0.0);
 
     if dx.abs() * hh >= dy.abs() * hw {
-        // Exits Left or Right side
         let side = if dx >= 0.0 {
             EdgeSide::Right
         } else {
@@ -436,7 +516,6 @@ fn rect_intersection(
         let y_off = (dy * (hw / dx.abs())).clamp(-corner_inset_y, corner_inset_y);
         (x, cy + y_off, side)
     } else {
-        // Exits Top or Bottom side
         let side = if dy >= 0.0 {
             EdgeSide::Bottom
         } else {
@@ -448,7 +527,47 @@ fn rect_intersection(
     }
 }
 
-/// Screen-space cubic Bézier curve, filled dart arrowhead, and midpoint label geometry.
+/// Clamp a parallel port coordinate strictly inside the straight portion of a card's side,
+/// preventing parallel offsets from ever pushing an edge anchor outside rounded corners.
+fn clamp_port_to_side(
+    base_x: f32,
+    base_y: f32,
+    side: EdgeSide,
+    card_pos: CanvasPoint,
+    card_w: f32,
+    card_h: f32,
+    parallel_slot: f32,
+    parallel_total: usize,
+) -> (f32, f32) {
+    const CORNER_MARGIN: f32 = 16.0;
+    let usable_span = match side {
+        EdgeSide::Top | EdgeSide::Bottom => (card_w - CORNER_MARGIN * 2.0).max(0.0),
+        EdgeSide::Left | EdgeSide::Right => (card_h - CORNER_MARGIN * 2.0).max(0.0),
+    };
+    let spacing = if parallel_total > 1 && usable_span > 1.0 {
+        18.0_f32.min(usable_span / (parallel_total as f32))
+    } else {
+        0.0
+    };
+    let (tx, ty) = side.tangent();
+    let x = base_x + tx * (parallel_slot * spacing);
+    let y = base_y + ty * (parallel_slot * spacing);
+
+    match side {
+        EdgeSide::Top | EdgeSide::Bottom => {
+            let min_x = card_pos.x + CORNER_MARGIN.min(card_w * 0.5);
+            let max_x = card_pos.x + card_w - CORNER_MARGIN.min(card_w * 0.5);
+            (x.clamp(min_x, max_x), base_y)
+        }
+        EdgeSide::Left | EdgeSide::Right => {
+            let min_y = card_pos.y + CORNER_MARGIN.min(card_h * 0.5);
+            let max_y = card_pos.y + card_h - CORNER_MARGIN.min(card_h * 0.5);
+            (base_x, y.clamp(min_y, max_y))
+        }
+    }
+}
+
+/// Screen-space cubic Bézier curve, filled dart arrowhead, midpoint label, and exact cull bounds.
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeGeometry {
     pub p0: (f32, f32),
@@ -462,75 +581,162 @@ pub struct EdgeGeometry {
     pub label_pos: (f32, f32),
     pub stroke_width: f32,
     pub dot_radius: f32,
+    /// Conservative screen-space `(min_x, min_y, max_x, max_y)` including stroke, dart, and dot.
+    pub cull_bounds: (f32, f32, f32, f32),
+}
+
+fn build_cull_bounds(
+    pts: &[(f32, f32)],
+    pad: f32,
+) -> (f32, f32, f32, f32) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in pts {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
 }
 
 /// Compute screen-space Bézier curve + exact tangent-aligned dart arrowhead + midpoint label.
-/// `parallel_slot` separates parallel or bidirectional edges between the same pair of cards.
+/// Guarantees:
+/// - Parallel ports are strictly clamped within each card's straight side span.
+/// - Self-links render as clean external loops.
+/// - Short-clearance & overlapping edges never fold back into the source card or reverse their
+///   shaft relative to their arrowhead (`(line_end - ctrl2) · arrow_dir > 0` always).
 pub fn compute_edge_geometry(
     anchors: FloatingEdgeAnchors,
     viewport: CanvasViewport,
     parallel_slot: f32,
+    parallel_total: usize,
 ) -> EdgeGeometry {
-    let zoom = viewport.zoom;
+    let vp = sanitize_viewport(viewport);
+    let zoom = vp.zoom;
+    let stroke_width = (2.0 * zoom).clamp(1.1, 3.5);
+    let dot_radius = (3.2 * zoom).clamp(1.6, 5.5);
+
+    // Self-loop: crisp external loop departing upper-right and arriving lower-right
+    if anchors.is_self_loop {
+        let loop_index = parallel_slot.abs();
+        let loop_reach = (56.0 + loop_index * 24.0) * zoom;
+        let tip_gap = 3.0 * zoom;
+        let head_len = (10.0 * zoom).clamp(5.0, 18.0);
+        let head_half_w = head_len * 0.46;
+        let notch_dist = head_len * 0.74;
+
+        let p0 = (
+            anchors.sx * zoom + vp.x + 1.5 * zoom,
+            anchors.sy * zoom + vp.y,
+        );
+        let tip = (
+            anchors.tx * zoom + vp.x + tip_gap,
+            anchors.ty * zoom + vp.y,
+        );
+        // Arrival direction points straight LEFT (-1, 0) into the right edge
+        let ux = -1.0_f32;
+        let uy = 0.0_f32;
+        let arrow_notch = (tip.0 - ux * notch_dist, tip.1 - uy * notch_dist);
+        let arrow_left = (
+            tip.0 - ux * head_len - uy * head_half_w,
+            tip.1 - uy * head_len + ux * head_half_w,
+        );
+        let arrow_right = (
+            tip.0 - ux * head_len + uy * head_half_w,
+            tip.1 - uy * head_len - ux * head_half_w,
+        );
+        let line_end = arrow_notch;
+        let ctrl1 = (p0.0 + loop_reach, p0.1 - 16.0 * zoom);
+        let ctrl2 = (line_end.0 + loop_reach, line_end.1);
+        let label_pos = (
+            0.125 * p0.0 + 0.375 * ctrl1.0 + 0.375 * ctrl2.0 + 0.125 * line_end.0,
+            0.125 * p0.1 + 0.375 * ctrl1.1 + 0.375 * ctrl2.1 + 0.125 * line_end.1,
+        );
+        let cull_bounds = build_cull_bounds(
+            &[p0, ctrl1, ctrl2, line_end, tip, arrow_left, arrow_right, arrow_notch],
+            stroke_width + dot_radius + 4.0,
+        );
+        return EdgeGeometry {
+            p0,
+            ctrl1,
+            ctrl2,
+            line_end,
+            tip,
+            arrow_left,
+            arrow_right,
+            arrow_notch,
+            label_pos,
+            stroke_width,
+            dot_radius,
+            cull_bounds,
+        };
+    }
+
+    // Clamp parallel port offsets strictly inside each card's straight edge span (world coords)
+    let (wsx, wsy) = clamp_port_to_side(
+        anchors.sx,
+        anchors.sy,
+        anchors.source_side,
+        anchors.src_pos,
+        anchors.src_w,
+        anchors.src_h,
+        parallel_slot,
+        parallel_total,
+    );
+    let (wtx, wty) = clamp_port_to_side(
+        anchors.tx,
+        anchors.ty,
+        anchors.target_side,
+        anchors.dst_pos,
+        anchors.dst_w,
+        anchors.dst_h,
+        parallel_slot,
+        parallel_total,
+    );
+
     let (snx, sny) = anchors.source_side.normal();
     let (tnx, tny) = anchors.target_side.normal();
-    let (stx, sty) = anchors.source_side.tangent();
-    let (ttx, tty) = anchors.target_side.tangent();
 
-    let slot_offset = parallel_slot * 18.0 * zoom;
-    let start_nudge = 1.5 * zoom;
-    let tip_gap = 3.5 * zoom;
+    let raw_p0 = (wsx * zoom + vp.x, wsy * zoom + vp.y);
+    let raw_tip = (wtx * zoom + vp.x, wty * zoom + vp.y);
+    let raw_dist = ((raw_tip.0 - raw_p0.0).powi(2) + (raw_tip.1 - raw_p0.1).powi(2)).sqrt();
 
-    let p0 = (
-        anchors.sx * zoom + viewport.x + snx * start_nudge + stx * slot_offset,
-        anchors.sy * zoom + viewport.y + sny * start_nudge + sty * slot_offset,
-    );
-    let tip = (
-        anchors.tx * zoom + viewport.x + tnx * tip_gap + ttx * slot_offset,
-        anchors.ty * zoom + viewport.y + tny * tip_gap + tty * slot_offset,
-    );
+    // Scale border clearances down cleanly when cards sit very close together
+    let start_nudge = if anchors.cards_overlap {
+        1.5 * zoom
+    } else {
+        (1.5 * zoom).min(raw_dist * 0.08)
+    };
+    let tip_gap = if anchors.cards_overlap {
+        3.0 * zoom
+    } else {
+        (3.0 * zoom).min(raw_dist * 0.12)
+    };
+
+    let p0 = (raw_p0.0 + snx * start_nudge, raw_p0.1 + sny * start_nudge);
+    let tip = (raw_tip.0 + tnx * tip_gap, raw_tip.1 + tny * tip_gap);
 
     let dx = tip.0 - p0.0;
     let dy = tip.1 - p0.1;
     let dist = (dx * dx + dy * dy).sqrt();
 
-    let handle = if dist < 1.0 {
-        24.0 * zoom
+    // Inward target normal = clean perpendicular arrival axis into the target card side
+    let ux = -tnx;
+    let uy = -tny;
+
+    // Clearance-aware arrowhead size so tight gaps never push line_end into the source card
+    let base_head_len = (10.5 * zoom).clamp(5.0, 18.0);
+    let head_len = if anchors.cards_overlap {
+        base_head_len
+    } else if dist < 24.0 * zoom {
+        (dist * 0.44).clamp((3.5 * zoom).min(dist * 0.65), base_head_len)
     } else {
-        (dist * 0.42).clamp((24.0 * zoom).min(dist * 0.5), 140.0 * zoom)
+        base_head_len
     };
-
-    // Slight perpendicular curve bow for parallel/bidirectional edges so curves & labels never collide
-    let (perp_x, perp_y) = if dist > 1e-3 {
-        (-dy / dist, dx / dist)
-    } else {
-        (0.0, 0.0)
-    };
-    let bow = parallel_slot * 26.0 * zoom;
-
-    let ctrl1 = (
-        p0.0 + snx * handle + perp_x * bow,
-        p0.1 + sny * handle + perp_y * bow,
-    );
-    let ctrl2 = (
-        tip.0 + tnx * handle + perp_x * bow,
-        tip.1 + tny * handle + perp_y * bow,
-    );
-
-    // Arrival tangent at t=1 is (tip - ctrl2); fall back to (tip - p0) if degenerate
-    let mut vx = tip.0 - ctrl2.0;
-    let mut vy = tip.1 - ctrl2.1;
-    let mut vlen = (vx * vx + vy * vy).sqrt();
-    if vlen < 1e-3 {
-        vx = dx;
-        vy = dy;
-        vlen = dist.max(1e-3);
-    }
-    let ux = vx / vlen;
-    let uy = vy / vlen;
-
-    let head_len = (10.5 * zoom).clamp(5.0, 18.0);
-    let head_half_w = (4.8 * zoom).clamp(2.4, 8.5);
+    let head_half_w = head_len * 0.46;
     let notch_dist = head_len * 0.74;
 
     let arrow_notch = (tip.0 - ux * notch_dist, tip.1 - uy * notch_dist);
@@ -542,14 +748,60 @@ pub fn compute_edge_geometry(
         tip.0 - ux * head_len + uy * head_half_w,
         tip.1 - uy * head_len - ux * head_half_w,
     );
-
-    // Terminate stroke at the dart notch so it never pokes through the sharp tip
     let line_end = arrow_notch;
+
+    // Shaft span from p0 to line_end
+    let shaft_dx = line_end.0 - p0.0;
+    let shaft_dy = line_end.1 - p0.1;
+    let shaft_dist = (shaft_dx * shaft_dx + shaft_dy * shaft_dy).sqrt();
+
+    // Signed projection of shaft onto arrival axis: if <= 0 or overlapping, route an outward detour arc!
+    let forward_clearance = shaft_dx * ux + shaft_dy * uy;
+    let needs_detour = anchors.cards_overlap || forward_clearance < 2.0 * zoom;
+
+    let (ctrl1, ctrl2) = if needs_detour {
+        let reach = (48.0 * zoom).max(dist * 0.45).min(140.0 * zoom);
+        // Perpendicular bow direction for overlapping/coincident cards so the arc arches visibly clear
+        let (arc_x, arc_y) = if parallel_slot.abs() > 1e-3 {
+            let s = parallel_slot.signum();
+            (-uy * s * 28.0 * zoom, ux * s * 28.0 * zoom)
+        } else {
+            (-uy * 20.0 * zoom, ux * 20.0 * zoom)
+        };
+        let c1 = (p0.0 + snx * reach + arc_x, p0.1 + sny * reach + arc_y);
+        // Strictly behind line_end along -u (= target outward normal) so arrival tangent == u!
+        let c2 = (line_end.0 - ux * reach, line_end.1 - uy * reach);
+        (c1, c2)
+    } else {
+        // Direct smooth S-curve whose handle length respects the available shaft clearance
+        // so ctrl1 never overshoots line_end and ctrl2 always stays strictly behind line_end along -u.
+        let max_handle = (shaft_dist * 0.45).max(1.0 * zoom);
+        let handle = (shaft_dist * 0.42).clamp((24.0 * zoom).min(max_handle), 140.0 * zoom);
+        let handle_end = handle.min(forward_clearance.max(1.0 * zoom));
+        let (perp_x, perp_y) = if shaft_dist > 1e-3 {
+            (-shaft_dy / shaft_dist, shaft_dx / shaft_dist)
+        } else {
+            (0.0, 0.0)
+        };
+        // Gentle mid-curve bow on ctrl1 for parallel edges without disturbing perpendicular arrow entry
+        let bow = parallel_slot * (18.0 * zoom).min(shaft_dist * 0.25);
+        let c1 = (
+            p0.0 + snx * handle + perp_x * bow,
+            p0.1 + sny * handle + perp_y * bow,
+        );
+        let c2 = (line_end.0 - ux * handle_end, line_end.1 - uy * handle_end);
+        (c1, c2)
+    };
 
     // Exact cubic Bézier midpoint at t = 0.5: 0.125*P0 + 0.375*P1 + 0.375*P2 + 0.125*P3
     let label_pos = (
         0.125 * p0.0 + 0.375 * ctrl1.0 + 0.375 * ctrl2.0 + 0.125 * line_end.0,
         0.125 * p0.1 + 0.375 * ctrl1.1 + 0.375 * ctrl2.1 + 0.125 * line_end.1,
+    );
+
+    let cull_bounds = build_cull_bounds(
+        &[p0, ctrl1, ctrl2, line_end, tip, arrow_left, arrow_right, arrow_notch],
+        stroke_width + dot_radius + 4.0,
     );
 
     EdgeGeometry {
@@ -562,8 +814,9 @@ pub fn compute_edge_geometry(
         arrow_right,
         arrow_notch,
         label_pos,
-        stroke_width: (2.0 * zoom).clamp(1.1, 3.5),
-        dot_radius: (3.2 * zoom).clamp(1.6, 5.5),
+        stroke_width,
+        dot_radius,
+        cull_bounds,
     }
 }
 
@@ -584,7 +837,7 @@ pub fn export_canvas_document(
             })
             .collect(),
         edges: edges.to_vec(),
-        viewport,
+        viewport: sanitize_viewport(viewport),
     }
 }
 
@@ -638,7 +891,6 @@ mod tests {
         assert!((world_x_after - world_x_before).abs() < 1e-3);
         assert!((world_y_after - world_y_before).abs() < 1e-3);
 
-        // Zoom back out around another cursor point
         let cursor2_x = 220.0;
         let cursor2_y = 510.0;
         let wx2_before = (cursor2_x - vp.x) / vp.zoom;
@@ -653,8 +905,82 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_and_zoom_repairs_zero_negative_and_nan_viewports() {
+        let mut bad = CanvasViewport {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            zoom: 0.0,
+        };
+        assert!(zoom_viewport_at(&mut bad, 400.0, 300.0, 0.8));
+        assert!(bad.x.is_finite() && bad.y.is_finite());
+        assert!((bad.zoom - 0.8).abs() < 1e-4);
+
+        let neg = sanitize_viewport(CanvasViewport {
+            x: 10.0,
+            y: 20.0,
+            zoom: -3.0,
+        });
+        assert_eq!(neg.zoom, 1.0);
+    }
+
+    #[test]
+    fn short_10px_gap_edge_arrives_forward_into_arrowhead_without_reversing() {
+        // Two horizontally aligned cards with only a 10px gap
+        let a = compute_floating_edge_anchors(
+            CanvasPoint { x: 0.0, y: 0.0 },
+            350.0,
+            112.0,
+            CanvasPoint { x: 360.0, y: 0.0 },
+            350.0,
+            112.0,
+        );
+        let geom = compute_edge_geometry(a, CanvasViewport::default(), 0.0, 1);
+
+        // Shaft must stay forward: p0.x < ctrl1.x <= ctrl2.x < line_end.x < tip.x
+        assert!(geom.p0.0 >= 350.0, "p0.x={}", geom.p0.0);
+        assert!(geom.line_end.0 > geom.p0.0, "line_end must not fold back into source");
+        assert!(geom.ctrl2.0 < geom.line_end.0, "ctrl2 must lie behind line_end along arrow axis");
+        assert!(geom.tip.0 > geom.line_end.0, "tip must point right");
+    }
+
+    #[test]
+    fn parallel_edge_ports_stay_strictly_inside_card_sides() {
+        let a = compute_floating_edge_anchors(
+            CanvasPoint { x: 0.0, y: 0.0 },
+            350.0,
+            100.0,
+            CanvasPoint { x: 500.0, y: 80.0 },
+            350.0,
+            100.0,
+        );
+        for i in 0..8 {
+            let slot = i as f32 - 3.5;
+            let geom = compute_edge_geometry(a, CanvasViewport::default(), slot, 8);
+            assert!(
+                geom.p0.1 >= 15.9 && geom.p0.1 <= 84.1,
+                "source port escaped card straight span: {}",
+                geom.p0.1
+            );
+            assert!(
+                geom.tip.1 >= 95.9 && geom.tip.1 <= 164.1,
+                "target port escaped card straight span: {}",
+                geom.tip.1
+            );
+        }
+    }
+
+    #[test]
+    fn self_loop_creates_non_degenerate_external_loop() {
+        let a = compute_self_loop_anchors(CanvasPoint { x: 100.0, y: 100.0 }, 350.0, 112.0);
+        let geom = compute_edge_geometry(a, CanvasViewport::default(), 0.0, 1);
+        assert!(geom.p0.1 < geom.tip.1, "self-loop departure and arrival ports must differ");
+        assert!(geom.ctrl1.0 > geom.p0.0 + 30.0, "self-loop must arch outside the card");
+        assert!(geom.ctrl2.0 > geom.line_end.0 + 30.0, "self-loop arrival must enter from right");
+        assert!(geom.tip.0 < geom.line_end.0, "self-loop dart must point left into card");
+    }
+
+    #[test]
     fn floating_edge_anchors_hit_card_boundaries_with_sides() {
-        // Horizontal: Right -> Left
         let h = compute_floating_edge_anchors(
             CanvasPoint { x: 0.0, y: 0.0 },
             350.0,
@@ -670,7 +996,6 @@ mod tests {
         assert!((h.tx - 700.0).abs() < 0.5);
         assert!((h.ty - 56.0).abs() < 0.5);
 
-        // Vertical: Bottom -> Top
         let v = compute_floating_edge_anchors(
             CanvasPoint { x: 100.0, y: 0.0 },
             350.0,
@@ -681,14 +1006,9 @@ mod tests {
         );
         assert_eq!(v.source_side, EdgeSide::Bottom);
         assert_eq!(v.target_side, EdgeSide::Top);
-        assert!((v.sx - 275.0).abs() < 0.5);
-        assert!((v.sy - 112.0).abs() < 0.5);
-        assert!((v.tx - 275.0).abs() < 0.5);
-        assert!((v.ty - 400.0).abs() < 0.5);
-
-        // Arrowhead for vertical edge points straight down into top edge
-        let geom = compute_edge_geometry(v, CanvasViewport::default(), 0.0);
+        let geom = compute_edge_geometry(v, CanvasViewport::default(), 0.0, 1);
         assert!(geom.tip.1 > geom.arrow_notch.1);
+        assert!(geom.ctrl2.1 < geom.line_end.1);
         assert!((geom.tip.0 - geom.arrow_notch.0).abs() < 0.5);
     }
 

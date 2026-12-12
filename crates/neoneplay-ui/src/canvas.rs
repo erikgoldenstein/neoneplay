@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use gpui::{
     AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId,
-    GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Rems,
-    ScrollEvent, Styled, Window, canvas, div, point, prelude::*, px, rems, rgb, rgba,
+    GlobalElementId, InspectorElementId, InteractiveElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels,
+    Rems, ScrollEvent, ScrollSource, Styled, Window, canvas, div, point, prelude::*, px, rems, rgb,
+    rgba,
 };
 use neoneplay_core::{
     CanvasPoint, FieldDiffKind, StagedOp, jsonld::is_valid_http_url,
@@ -16,9 +17,9 @@ use neoneplay_ontology::XSD_NS;
 use crate::NeonePlayApp;
 use crate::state::{
     CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState, MenuTab,
-    compute_edge_geometry, compute_floating_edge_anchors, fit_viewport_to_nodes,
-    format_display_value, format_timestamp_short, is_rect_in_viewport, short_iri_name,
-    short_uri_tail, zoom_viewport_at,
+    compute_edge_geometry, compute_floating_edge_anchors, compute_self_loop_anchors,
+    fit_viewport_to_nodes, format_display_value, format_timestamp_short, is_rect_in_viewport,
+    sanitize_viewport, short_iri_name, short_uri_tail, zoom_viewport_at,
 };
 use crate::theme::{parse_hex_color, transition_200ms};
 
@@ -34,13 +35,12 @@ type CardHeightMap = Rc<RefCell<HashMap<String, f32>>>;
 struct CardMeasure {
     uri: String,
     heights: CardHeightMap,
-    has_edges: bool,
 }
 
 /// Wrapper element that scales all `rems(...)` layout, typography, padding, gaps,
 /// and border radii inside its subtree proportionally to `viewport.zoom`, and
 /// optionally measures the exact rendered world-space height of a card during
-/// `prepaint` so floating edges attach cleanly to card boundaries.
+/// `prepaint` so floating edges and the minimap stay pixel-exact.
 struct RemSizeScope {
     rem_size: Pixels,
     zoom: f32,
@@ -62,17 +62,12 @@ impl RemSizeScope {
         zoom: f32,
         uri: String,
         heights: CardHeightMap,
-        has_edges: bool,
         child: impl IntoElement,
     ) -> Self {
         Self {
             rem_size: px((16.0 * zoom).clamp(4.0, 48.0)),
             zoom,
-            measure: Some(CardMeasure {
-                uri,
-                heights,
-                has_edges,
-            }),
+            measure: Some(CardMeasure { uri, heights }),
             child: child.into_any_element(),
         }
     }
@@ -118,11 +113,9 @@ impl Element for RemSizeScope {
                 let world_h = (h_px / self.zoom).max(60.0);
                 let mut map = m.heights.borrow_mut();
                 let prev = map.get(&m.uri).copied().unwrap_or(0.0);
-                if (prev - world_h).abs() > 1.5 {
+                if (prev - world_h).abs() > 0.5 {
                     map.insert(m.uri.clone(), world_h);
-                    if m.has_edges {
-                        window.request_animation_frame();
-                    }
+                    window.request_animation_frame();
                 }
             }
         }
@@ -167,19 +160,20 @@ fn paint_filled_dot(window: &mut Window, cx: f32, cy: f32, radius: f32, color: g
 
 impl NeonePlayApp {
     fn node_world_height(&self, uri: &str, node: &LoNodeState) -> f32 {
+        let is_adding = self.card_editor.adding_on_card.as_deref() == Some(uri);
         self.measured_card_heights
             .borrow()
             .get(uri)
             .copied()
-            .unwrap_or_else(|| node.estimated_card_height())
+            .unwrap_or_else(|| node.estimated_card_height(is_adding))
     }
 
     /// Full-viewport infinite dotted canvas with true proportional zoom, mouse-anchored
-    /// scroll zoom, pixel-accurate GPU bezier edges with tangent-aligned arrowheads,
+    /// scroll & pinch zoom, pixel-accurate GPU bezier edges with tangent-aligned arrowheads,
     /// z-ordered `LOCard` nodes with inline property editing/adding, zoom controls, and MiniMap.
     pub fn render_canvas(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let viewport = self.viewport;
+        let viewport = sanitize_viewport(self.viewport);
         let vp_size = window.viewport_size();
         let vw: f32 = vp_size.width.into();
         let vh: f32 = vp_size.height.into();
@@ -238,20 +232,21 @@ impl NeonePlayApp {
                     0.0
                 };
 
-                let anchors = compute_floating_edge_anchors(
-                    src.position,
-                    CARD_WIDTH,
-                    src_h,
-                    dst.position,
-                    CARD_WIDTH,
-                    dst_h,
-                );
-                let geom = compute_edge_geometry(anchors, viewport, parallel_slot);
+                let anchors = if edge.source == edge.target {
+                    compute_self_loop_anchors(src.position, CARD_WIDTH, src_h)
+                } else {
+                    compute_floating_edge_anchors(
+                        src.position,
+                        CARD_WIDTH,
+                        src_h,
+                        dst.position,
+                        CARD_WIDTH,
+                        dst_h,
+                    )
+                };
+                let geom = compute_edge_geometry(anchors, viewport, parallel_slot, total);
 
-                let min_x = geom.p0.0.min(geom.tip.0).min(geom.ctrl1.0).min(geom.ctrl2.0);
-                let max_x = geom.p0.0.max(geom.tip.0).max(geom.ctrl1.0).max(geom.ctrl2.0);
-                let min_y = geom.p0.1.min(geom.tip.1).min(geom.ctrl1.1).min(geom.ctrl2.1);
-                let max_y = geom.p0.1.max(geom.tip.1).max(geom.ctrl1.1).max(geom.ctrl2.1);
+                let (min_x, min_y, max_x, max_y) = geom.cull_bounds;
                 if !is_rect_in_viewport(
                     min_x,
                     min_y,
@@ -301,26 +296,30 @@ impl NeonePlayApp {
                         .left(px(mx - wrap_w * 0.5))
                         .top(px(my - pill_h * 0.5))
                         .w(px(wrap_w))
+                        .h(px(pill_h))
                         .flex()
                         .justify_center()
                         .items_center()
                         .child(
                             div()
+                                .max_w(r(200.0))
+                                .h(r(22.0))
                                 .px_2()
-                                .py_0p5()
                                 .rounded_full()
                                 .bg(if *is_active {
                                     theme.accent_soft
                                 } else {
                                     theme.card_bg
                                 })
-                                .border_1()
+                                .border(px((1.0 * viewport.zoom).clamp(0.75, 2.0)))
                                 .border_color(if *is_active {
                                     theme.accent_border
                                 } else {
                                     theme.card_border
                                 })
                                 .shadow_xs()
+                                .flex()
+                                .items_center()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if *is_active {
@@ -328,7 +327,7 @@ impl NeonePlayApp {
                                 } else {
                                     theme.text_secondary
                                 })
-                                .whitespace_nowrap()
+                                .truncate()
                                 .child(label.clone()),
                         );
                     Some(RemSizeScope::scaled(viewport.zoom, pill))
@@ -355,7 +354,11 @@ impl NeonePlayApp {
                 let sx = node.position.x * viewport.zoom + viewport.x;
                 let sy = node.position.y * viewport.zoom + viewport.y;
                 let scaled_w = CARD_WIDTH * viewport.zoom;
-                let scaled_h = self.node_world_height(uri, node) * viewport.zoom;
+                // Conservative cull height when unmeasured so expanded cards above the viewport aren't skipped
+                let is_measured = self.measured_card_heights.borrow().contains_key(uri);
+                let cull_world_h = self.node_world_height(uri, node)
+                    + if is_measured { 0.0 } else { 140.0 };
+                let scaled_h = cull_world_h * viewport.zoom;
                 let is_dragging = dragging_uri == Some(uri.as_str());
                 if !is_dragging
                     && !is_rect_in_viewport(sx, sy, scaled_w, scaled_h, vw, vh, CULL_MARGIN)
@@ -369,17 +372,12 @@ impl NeonePlayApp {
                             .rows
                             .iter()
                             .any(|r| r.value.to_lowercase().contains(&search_filter)));
-                let has_edges = self
-                    .edges
-                    .iter()
-                    .any(|e| e.source == node.uri || e.target == node.uri);
                 let card_el = self.render_lo_card(node, highlighted, cx);
                 Some(
                     RemSizeScope::measured_card(
                         viewport.zoom,
                         node.uri.clone(),
                         self.measured_card_heights.clone(),
-                        has_edges,
                         card_el,
                     )
                     .into_any_element(),
@@ -449,8 +447,24 @@ impl NeonePlayApp {
                     }
                 }),
             )
-            // Smooth mouse-cursor-anchored multiplicative zoom!
+            // Smooth mouse-cursor-anchored multiplicative zoom for pointer wheel/trackpad,
+            // and natural panning for touchscreen scroll gestures!
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                if event.source == ScrollSource::Touch {
+                    let (dx, dy) = match event.delta {
+                        gpui::ScrollDelta::Lines(p) => (p.x * 24.0, p.y * 24.0),
+                        gpui::ScrollDelta::Pixels(p) => (p.x.into(), p.y.into()),
+                    };
+                    if dx.is_finite() && dy.is_finite() {
+                        this.viewport = sanitize_viewport(this.viewport);
+                        this.viewport.x += dx;
+                        this.viewport.y += dy;
+                        this.schedule_viewport_persist(cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+
                 let mx: f32 = event.position.x.into();
                 let my: f32 = event.position.y.into();
                 let raw_step = match event.delta {
@@ -460,11 +474,25 @@ impl NeonePlayApp {
                         py * 0.0028
                     }
                 };
-                if raw_step.abs() < 1e-5 {
+                if !raw_step.is_finite() || raw_step.abs() < 1e-5 {
                     return;
                 }
                 let factor = raw_step.clamp(-0.6, 0.6).exp();
                 if zoom_viewport_at(&mut this.viewport, mx, my, factor) {
+                    this.schedule_viewport_persist(cx);
+                    cx.notify();
+                }
+            }))
+            // Native trackpad pinch-to-zoom anchored at pinch center
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                if !event.delta.is_finite() || event.delta.abs() < 1e-5 {
+                    return;
+                }
+                let mx: f32 = event.position.x.into();
+                let my: f32 = event.position.y.into();
+                let factor = (1.0 + event.delta).clamp(0.5, 2.0);
+                if zoom_viewport_at(&mut this.viewport, mx, my, factor) {
+                    this.schedule_viewport_persist(cx);
                     cx.notify();
                 }
             }))
@@ -478,7 +506,7 @@ impl NeonePlayApp {
                         let bx: f32 = bounds.origin.x.into();
                         let by: f32 = bounds.origin.y.into();
 
-                        if !modal_open {
+                        if !modal_open && viewport.zoom.is_finite() && viewport.zoom > 0.0 {
                             // Scale grid spacing cleanly with zoom, doubling when zoomed far out
                             let mut step = 32.0 * viewport.zoom;
                             while step < 22.0 {
@@ -685,6 +713,7 @@ impl NeonePlayApp {
                                     vh * 0.5,
                                     1.2,
                                 ) {
+                                    this.persist_config();
                                     cx.notify();
                                 }
                             }))
@@ -705,13 +734,15 @@ impl NeonePlayApp {
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let factor = 1.0 / this.viewport.zoom.max(0.01);
+                                let cur_zoom = sanitize_viewport(this.viewport).zoom;
+                                let factor = 1.0 / cur_zoom;
                                 if zoom_viewport_at(
                                     &mut this.viewport,
                                     vw * 0.5,
                                     vh * 0.5,
                                     factor,
                                 ) {
+                                    this.persist_config();
                                     cx.notify();
                                 }
                             }))
@@ -738,6 +769,7 @@ impl NeonePlayApp {
                                     vh * 0.5,
                                     1.0 / 1.2,
                                 ) {
+                                    this.persist_config();
                                     cx.notify();
                                 }
                             }))
@@ -762,7 +794,13 @@ impl NeonePlayApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let next_vp = {
                                             let heights = this.measured_card_heights.borrow();
-                                            fit_viewport_to_nodes(&this.nodes, &heights, vw, vh)
+                                            fit_viewport_to_nodes(
+                                                &this.nodes,
+                                                &heights,
+                                                this.card_editor.adding_on_card.as_deref(),
+                                                vw,
+                                                vh,
+                                            )
                                         };
                                         this.viewport = next_vp;
                                         this.persist_config();
@@ -975,6 +1013,12 @@ impl NeonePlayApp {
             theme.card_border
         };
 
+        let border_w = if highlighted || is_selected || in_edit {
+            px((2.0 * self.viewport.zoom).clamp(1.25, 3.25))
+        } else {
+            px((1.0 * self.viewport.zoom).clamp(0.75, 2.25))
+        };
+
         div()
             .id(ElementId::Name(format!("card-{}", node.uri).into()))
             .absolute()
@@ -983,8 +1027,7 @@ impl NeonePlayApp {
             .w(r(CARD_WIDTH))
             .rounded_xl()
             .bg(theme.card_bg)
-            .when(highlighted || is_selected || in_edit, |el| el.border_2())
-            .when(!(highlighted || is_selected || in_edit), |el| el.border_1())
+            .border(border_w)
             .border_color(border_color)
             .shadow_lg()
             .overflow_hidden()
@@ -2106,6 +2149,7 @@ impl NeonePlayApp {
                     } else if row.is_external_lo && !is_staged_delete {
                         let target_uri = row.value.clone();
                         let edge_label = row.label.clone();
+                        let predicate_iri = row.predicate_iri.clone();
                         let short_target = short_uri_tail(&row.value);
                         div()
                             .flex_1()
@@ -2148,6 +2192,7 @@ impl NeonePlayApp {
                                             &src_uri,
                                             target_uri.clone(),
                                             edge_label.clone(),
+                                            Some(predicate_iri.clone()),
                                             cx,
                                         );
                                     }))

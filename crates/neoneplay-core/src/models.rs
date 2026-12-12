@@ -201,6 +201,8 @@ pub struct CanvasEdge {
     pub target: String,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate_iri: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

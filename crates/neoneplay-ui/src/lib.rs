@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::state::{
     CARD_WIDTH, ExpansionState, HistoryViewMode, HubState, LoNodeState, MenuTab, ToastMessage,
-    WorkflowSubTab, short_iri_name,
+    WorkflowSubTab, sanitize_viewport, short_iri_name,
 };
 use crate::text_input::SimpleTextInput;
 use crate::theme::{Theme, transition_200ms};
@@ -142,6 +142,7 @@ pub struct NeonePlayApp {
     pub tab_anim_seq: u64,
     pub watch_anim_seq: u64,
     pub live_watch_gen: u64,
+    pub viewport_save_seq: u64,
     pub theme_anim_seq: u64,
     pub history_mode: HistoryViewMode,
     pub workflow_tab: WorkflowSubTab,
@@ -263,6 +264,7 @@ impl NeonePlayApp {
             tab_anim_seq: 0,
             watch_anim_seq: 0,
             live_watch_gen: 0,
+            viewport_save_seq: 0,
             theme_anim_seq: 0,
             history_mode: HistoryViewMode::AllOpenData,
             workflow_tab: WorkflowSubTab::ActionRequests,
@@ -286,6 +288,7 @@ impl NeonePlayApp {
     }
 
     pub fn persist_config(&mut self) {
+        self.viewport = sanitize_viewport(self.viewport);
         self.config.last_canvas = Some(crate::state::export_canvas_document(
             &self.nodes,
             &self.edges,
@@ -306,6 +309,27 @@ impl NeonePlayApp {
                 tracing::warn!("Failed saving config: {e}");
             }
         }
+    }
+
+    /// Debounced viewport persistence so continuous wheel/pinch zoom always saves its final state.
+    pub fn schedule_viewport_persist(&mut self, cx: &mut Context<Self>) {
+        self.viewport_save_seq = self.viewport_save_seq.wrapping_add(1);
+        let seq = self.viewport_save_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |app, _| {
+                if app.viewport_save_seq == seq {
+                    app.persist_config();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn invalidate_card_height(&self, uri: &str) {
+        self.measured_card_heights.borrow_mut().remove(uri);
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -452,6 +476,7 @@ impl NeonePlayApp {
                 }
             }
         }
+        self.invalidate_card_height(uri);
         self.bring_node_to_front(uri);
         cx.notify();
     }
@@ -465,6 +490,7 @@ impl NeonePlayApp {
                 n.expand_anim_seq = n.expand_anim_seq.wrapping_add(1);
             }
         }
+        self.invalidate_card_height(&uri);
         self.bring_node_to_front(&uri);
         cx.notify();
     }
@@ -486,12 +512,14 @@ impl NeonePlayApp {
         {
             self.card_editor.editing_row = None;
         }
+        self.invalidate_card_height(uri);
         cx.notify();
     }
 
     pub fn open_add_property(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.card_editor.adding_on_card.as_deref() == Some(uri.as_str()) {
             self.card_editor.adding_on_card = None;
+            self.invalidate_card_height(&uri);
             cx.notify();
             return;
         }
@@ -509,6 +537,7 @@ impl NeonePlayApp {
             .update(cx, |inp, cx| inp.set_value("", cx));
         let fh = self.card_editor.add_prop_query.read(cx).focus_handle.clone();
         window.focus(&fh, cx);
+        self.invalidate_card_height(&uri);
         self.bring_node_to_front(&uri);
         cx.notify();
     }
@@ -917,6 +946,7 @@ impl NeonePlayApp {
                         }
                     }
                 }
+                app.invalidate_card_height(&uri);
                 if let Some(entry) = new_history_entry {
                     let count = entry.diffs.len();
                     let lo_type = entry.lo_type.clone();
@@ -932,6 +962,38 @@ impl NeonePlayApp {
             });
         })
         .detach();
+    }
+
+    fn insert_edge_dedup(
+        &mut self,
+        source_uri: &str,
+        target_uri: String,
+        label: String,
+        predicate_iri: Option<String>,
+    ) {
+        if !self.nodes.contains_key(source_uri) || !self.nodes.contains_key(&target_uri) {
+            return;
+        }
+        let exists = self.edges.iter().any(|e| {
+            if e.source != source_uri || e.target != target_uri {
+                return false;
+            }
+            match (&e.predicate_iri, &predicate_iri) {
+                (Some(a), Some(b)) => a == b,
+                _ => e.label.as_deref() == Some(label.as_str()),
+            }
+        });
+        if !exists {
+            let pred_key = predicate_iri.as_deref().unwrap_or(label.as_str());
+            let edge_id = format!("{source_uri}::{pred_key}->{target_uri}");
+            self.edges.push(CanvasEdge {
+                id: edge_id,
+                source: source_uri.to_string(),
+                target: target_uri,
+                label: Some(label),
+                predicate_iri,
+            });
+        }
     }
 
     pub fn spawn_linked_objects(&mut self, source_uri: &str, cx: &mut Context<Self>) {
@@ -951,15 +1013,12 @@ impl NeonePlayApp {
             if !self.nodes.contains_key(&link.target_uri) {
                 self.add_and_fetch_lo(link.target_uri.clone(), target_pos, cx);
             }
-            let edge_id = format!("{source_uri}->{}", link.target_uri);
-            if !self.edges.iter().any(|e| e.id == edge_id) {
-                self.edges.push(CanvasEdge {
-                    id: edge_id,
-                    source: source_uri.to_string(),
-                    target: link.target_uri,
-                    label: Some(link.label),
-                });
-            }
+            self.insert_edge_dedup(
+                source_uri,
+                link.target_uri,
+                link.label,
+                Some(link.predicate_iri),
+            );
         }
         self.persist_config();
         cx.notify();
@@ -970,32 +1029,23 @@ impl NeonePlayApp {
         source_uri: &str,
         target_uri: String,
         label: String,
+        predicate_iri: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let origin = self
-            .nodes
-            .get(source_uri)
-            .map(|n| n.position)
-            .unwrap_or(CanvasPoint { x: 100.0, y: 120.0 });
+        let Some(origin) = self.nodes.get(source_uri).map(|n| n.position) else {
+            return;
+        };
         if !self.nodes.contains_key(&target_uri) {
             self.add_and_fetch_lo(
                 target_uri.clone(),
                 CanvasPoint {
-                    x: origin.x + CARD_WIDTH + 120.0,
+                    x: origin.x + CARD_WIDTH + 140.0,
                     y: origin.y,
                 },
                 cx,
             );
         }
-        let edge_id = format!("{source_uri}->{target_uri}");
-        if !self.edges.iter().any(|e| e.id == edge_id) {
-            self.edges.push(CanvasEdge {
-                id: edge_id,
-                source: source_uri.to_string(),
-                target: target_uri,
-                label: Some(label),
-            });
-        }
+        self.insert_edge_dedup(source_uri, target_uri, label, predicate_iri);
         self.persist_config();
         cx.notify();
     }
@@ -1619,20 +1669,38 @@ impl NeonePlayApp {
     pub fn load_canvas_document(&mut self, doc: CanvasDocument, cx: &mut Context<Self>) {
         self.nodes.clear();
         self.measured_card_heights.borrow_mut().clear();
-        self.edges = doc.edges;
-        self.viewport = doc.viewport;
+        self.edges.clear();
+        self.viewport = sanitize_viewport(doc.viewport);
+
+        let mut id_to_uri: HashMap<String, String> = HashMap::new();
         for node in doc.nodes {
             let uri = if node.data.uri.is_empty() {
-                node.id
+                node.id.clone()
             } else {
-                node.data.uri
+                node.data.uri.clone()
             };
+            id_to_uri.insert(node.id, uri.clone());
+            id_to_uri.insert(uri.clone(), uri.clone());
+
             let z = self.next_z_index;
             self.next_z_index = self.next_z_index.wrapping_add(1);
             let mut state = LoNodeState::new(uri.clone(), node.position);
             state.z_index = z;
             self.nodes.insert(uri.clone(), state);
             self.fetch_lo(uri, None, cx);
+        }
+
+        for edge in doc.edges {
+            let src = id_to_uri
+                .get(&edge.source)
+                .cloned()
+                .unwrap_or(edge.source);
+            let dst = id_to_uri
+                .get(&edge.target)
+                .cloned()
+                .unwrap_or(edge.target);
+            let label = edge.label.unwrap_or_default();
+            self.insert_edge_dedup(&src, dst, label, edge.predicate_iri);
         }
         cx.notify();
     }
