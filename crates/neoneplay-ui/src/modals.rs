@@ -36,7 +36,7 @@ impl NeonePlayApp {
         let tab_seq = self.tab_anim_seq;
 
         // Sliding active-tab highlight bar (uniform tab width -> indicator glides smoothly in 200ms!)
-        const TAB_W: f32 = 120.0;
+        const TAB_W: f32 = 105.0;
         const TAB_GAP: f32 = 4.0;
         const TAB_PAD: f32 = 4.0;
         let active_idx = MenuTab::ALL
@@ -125,6 +125,7 @@ impl NeonePlayApp {
             MenuTab::Workflows => self.render_tab_workflows(window, cx).into_any_element(),
             MenuTab::Ontologies => self.render_tab_ontologies(window, cx).into_any_element(),
             MenuTab::Workspace => self.render_tab_workspace(window, cx).into_any_element(),
+            MenuTab::UiSettings => self.render_tab_ui_settings(window, cx).into_any_element(),
         };
 
         // Backdrop + fixed-size centered shadcn Dialog shell (always 920x680, scrollable body, 200ms enter & exit)
@@ -1657,7 +1658,7 @@ impl NeonePlayApp {
     }
 
     // -----------------------------------------------------------------------
-    // Tab 7: Workspace (Network Save/Restore, Proxy URL, Appearance)
+    // Tab 7: Workspace (Network Save/Restore & Proxy URL)
     // -----------------------------------------------------------------------
     fn render_tab_workspace(
         &self,
@@ -1674,7 +1675,7 @@ impl NeonePlayApp {
                 card(theme)
                     .child(section_header(
                         theme,
-                        "Proxy & Appearance",
+                        "Proxy Routing",
                         "Requests route via the local CORS/auth proxy by default.",
                     ))
                     .child(
@@ -1709,16 +1710,7 @@ impl NeonePlayApp {
                                     this.show_toast("Proxy URL updated", false, cx);
                                 }),
                             )),
-                    )
-                    .child(switch_row(
-                        "ws-dark-mode",
-                        "Dark Mode",
-                        self.config.dark_mode,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_theme(cx);
-                        }),
-                    )),
+                    ),
             )
             .child(
                 card(theme)
@@ -1779,6 +1771,135 @@ impl NeonePlayApp {
                             }
                         }),
                     ))),
+            )
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 8: UI Settings (Notifications & Appearance)
+    // -----------------------------------------------------------------------
+    fn render_tab_ui_settings(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+        let current_secs = self.config.notification_timeout_secs.max(1);
+        const PRESET_TIMEOUTS: &[u64] = &[3, 5, 10, 15, 30];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(section_header(
+                                theme,
+                                "Notifications",
+                                "Notifications appear at the top right below the header and stay open while hovered.",
+                            ))
+                            .child(badge(
+                                format!("Current: {current_secs}s"),
+                                BadgeVariant::Accent,
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .child(div().w(px(220.0)).child(field(
+                                theme,
+                                "Auto-dismiss delay (seconds)",
+                                self.modal_forms.notification_timeout_input.clone(),
+                            )))
+                            .child(button(
+                                "save-notif-timeout-btn",
+                                "Apply",
+                                ButtonVariant::Primary,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let raw = this
+                                        .modal_forms
+                                        .notification_timeout_input
+                                        .read(cx)
+                                        .text()
+                                        .to_string();
+                                    this.apply_notification_timeout(&raw, true, cx);
+                                }),
+                            ))
+                            .child(button(
+                                "test-notif-btn",
+                                "Test Notification",
+                                ButtonVariant::Outline,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let secs = this.config.notification_timeout_secs.max(1);
+                                    this.show_toast(
+                                        format!(
+                                            "Sample notification — auto-dismisses after {secs}s (hover to pause)"
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_secondary)
+                                    .child("Presets:"),
+                            )
+                            .children(PRESET_TIMEOUTS.iter().copied().map(|secs| {
+                                let label = if secs == neoneplay_storage::DEFAULT_NOTIFICATION_TIMEOUT_SECS {
+                                    format!("{secs}s (Default)")
+                                } else {
+                                    format!("{secs}s")
+                                };
+                                button(
+                                    gpui::ElementId::Name(format!("notif-preset-{secs}").into()),
+                                    label,
+                                    ButtonVariant::Chip {
+                                        active: current_secs == secs,
+                                    },
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_notification_timeout(secs, true, cx);
+                                    }),
+                                )
+                            })),
+                    ),
+            )
+            .child(
+                card(theme)
+                    .child(section_header(
+                        theme,
+                        "Appearance",
+                        "Switch between light and dark interface themes.",
+                    ))
+                    .child(switch_row(
+                        "ui-dark-mode",
+                        "Dark Mode",
+                        self.config.dark_mode,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_theme(cx);
+                        }),
+                    )),
             )
     }
 }

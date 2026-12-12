@@ -29,8 +29,9 @@ use std::rc::Rc;
 use uuid::Uuid;
 
 use crate::state::{
-    CARD_WIDTH, ExpansionState, HistoryViewMode, HubState, LoNodeState, MenuTab, ToastMessage,
-    WorkflowSubTab, sanitize_viewport, short_iri_name,
+    CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState, LoNodeState, MenuTab,
+    ToastMessage, WorkflowSubTab, parse_notification_timeout_secs, sanitize_viewport,
+    short_iri_name,
 };
 use crate::text_input::SimpleTextInput;
 use crate::theme::{Theme, transition_200ms};
@@ -105,6 +106,8 @@ pub struct ModalForms {
     pub ver_desc: Entity<SimpleTextInput>,
     // Network JSON Import/Export
     pub network_json_input: Entity<SimpleTextInput>,
+    // UI Settings
+    pub notification_timeout_input: Entity<SimpleTextInput>,
 }
 
 /// Inline card property editor state (add new properties from ontology + edit existing values).
@@ -150,7 +153,7 @@ pub struct NeonePlayApp {
     pub modal_forms: ModalForms,
     pub card_editor: CardEditorState,
     pub hub: HubState,
-    pub toast: Option<ToastMessage>,
+    pub toasts: Vec<ToastMessage>,
 }
 
 impl NeonePlayApp {
@@ -176,6 +179,7 @@ impl NeonePlayApp {
             SimpleTextInput::new("Search or paste ONE Record URI...", false, cx).borderless()
         });
         let proxy_default = config.proxy_url.clone().unwrap_or_default();
+        let notif_timeout_default = config.notification_timeout_secs.max(1).to_string();
 
         let server_form = ServerForm {
             editing_id: None,
@@ -197,6 +201,18 @@ impl NeonePlayApp {
             custom_ont_prefix: cx.new(|cx| SimpleTextInput::new("Prefix (e.g. corp)", false, cx)),
             custom_ont_ttl: cx.new(|cx| SimpleTextInput::new("Paste Turtle (.ttl) extension ontology...", false, cx)),
         };
+
+        let app_weak = cx.weak_entity();
+        let notification_timeout_input = cx.new(|cx| {
+            let mut inp = SimpleTextInput::new("10", false, cx).with_value(notif_timeout_default);
+            inp.on_submit = Some(Box::new(move |val, _, cx| {
+                let raw = val.to_string();
+                let _ = app_weak.update(cx, |app, cx| {
+                    app.apply_notification_timeout(&raw, false, cx);
+                });
+            }));
+            inp
+        });
 
         let first_server_id = config.servers.first().map(|s| s.id);
         let modal_forms = ModalForms {
@@ -220,6 +236,7 @@ impl NeonePlayApp {
             ver_lo_uri: cx.new(|cx| SimpleTextInput::new("Logistics Object URI to verify", false, cx)),
             ver_desc: cx.new(|cx| SimpleTextInput::new("Verification description / anomaly note", false, cx)),
             network_json_input: cx.new(|cx| SimpleTextInput::new("Paste nf-*.json network payload to restore...", false, cx)),
+            notification_timeout_input,
         };
 
         let card_editor = CardEditorState {
@@ -274,7 +291,7 @@ impl NeonePlayApp {
             modal_forms,
             card_editor,
             hub: HubState::default(),
-            toast: None,
+            toasts: Vec::new(),
         };
 
         // Restore last canvas if present
@@ -336,26 +353,94 @@ impl NeonePlayApp {
 
     pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         let id = Uuid::new_v4();
-        self.toast = Some(ToastMessage {
-            id,
-            text: text.into(),
-            is_error,
-        });
+        let initial_seq = 1;
+        self.toasts.insert(
+            0,
+            ToastMessage {
+                id,
+                text: text.into(),
+                is_error,
+                hovered: false,
+                timer_seq: initial_seq,
+            },
+        );
+        self.toasts.truncate(5);
+        self.schedule_toast_dismiss(id, initial_seq, cx);
         cx.notify();
+    }
 
-        if !is_error {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(4))
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    if app.toast.as_ref().map(|t| t.id) == Some(id) {
-                        app.toast = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+    fn schedule_toast_dismiss(&self, id: Uuid, seq: u64, cx: &mut Context<Self>) {
+        let secs = self.config.notification_timeout_secs.max(1);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(secs))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let should_remove = app
+                    .toasts
+                    .iter()
+                    .any(|t| t.id == id && t.timer_seq == seq && !t.hovered);
+                if should_remove {
+                    app.toasts.retain(|t| t.id != id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_toast_hovered(&mut self, id: Uuid, hovered: bool, cx: &mut Context<Self>) {
+        let next_seq = {
+            let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) else {
+                return;
+            };
+            if toast.hovered == hovered {
+                return;
+            }
+            toast.hovered = hovered;
+            toast.timer_seq = toast.timer_seq.wrapping_add(1);
+            toast.timer_seq
+        };
+        if !hovered {
+            self.schedule_toast_dismiss(id, next_seq, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.toasts.retain(|t| t.id != id);
+        cx.notify();
+    }
+
+    pub fn set_notification_timeout(
+        &mut self,
+        secs: u64,
+        sync_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.notification_timeout_secs = secs;
+        if sync_input {
+            self.modal_forms
+                .notification_timeout_input
+                .update(cx, |inp, cx| inp.set_value(secs.to_string(), cx));
+        }
+        self.persist_config();
+        self.show_toast(
+            format!("Notifications will auto-dismiss after {secs}s"),
+            false,
+            cx,
+        );
+    }
+
+    pub fn apply_notification_timeout(
+        &mut self,
+        raw: &str,
+        sync_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match parse_notification_timeout_secs(raw) {
+            Ok(secs) => self.set_notification_timeout(secs, sync_input, cx),
+            Err(msg) => self.show_toast(msg, true, cx),
         }
     }
 
@@ -1726,21 +1811,34 @@ impl Render for NeonePlayApp {
             .when(self.active_menu.is_some() || self.closing_menu.is_some(), |el| {
                 el.child(self.render_unified_menu(window, cx))
             })
-            // Toast notification banner (bottom-center so it never collides with Zoom Controls or MiniMap)
-            .when_some(self.toast.clone(), |el, toast| {
-                let toast_anim_id =
-                    gpui::ElementId::Name(format!("toast-{}", toast.id).into());
+            // Toast notifications (top-right below the header; auto-dismiss after configured delay unless hovered)
+            .when(!self.toasts.is_empty(), |el| {
                 el.child(
                     div()
                         .absolute()
-                        .bottom_4()
-                        .left_0()
-                        .right_0()
+                        .top(px(HEADER_HEIGHT + 12.0))
+                        .right_4()
                         .flex()
-                        .justify_center()
-                        .child(
+                        .flex_col()
+                        .items_end()
+                        .gap_2()
+                        .children(self.toasts.clone().into_iter().map(|toast| {
+                            let tid = toast.id;
+                            let toast_box_id =
+                                gpui::ElementId::Name(format!("toast-box-{tid}").into());
+                            let toast_anim_id =
+                                gpui::ElementId::Name(format!("toast-anim-{tid}").into());
+                            let dismiss_id =
+                                gpui::ElementId::Name(format!("dismiss-toast-{tid}").into());
                             div()
-                                .max_w(px(460.0))
+                                .id(toast_box_id)
+                                .hover_listener_mode(
+                                    gpui::HoverListenerMode::InputModalityIndependent,
+                                )
+                                .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                                    this.set_toast_hovered(tid, hovered, cx);
+                                }))
+                                .max_w(px(420.0))
                                 .px_4()
                                 .py_2p5()
                                 .rounded_xl()
@@ -1753,6 +1851,8 @@ impl Render for NeonePlayApp {
                                 .border_1()
                                 .border_color(if toast.is_error {
                                     theme.danger
+                                } else if toast.hovered {
+                                    theme.accent_border
                                 } else {
                                     theme.card_border
                                 })
@@ -1782,7 +1882,7 @@ impl Render for NeonePlayApp {
                                 .child(div().flex_1().min_w_0().child(toast.text))
                                 .child(
                                     div()
-                                        .id("dismiss-toast")
+                                        .id(dismiss_id)
                                         .cursor_pointer()
                                         .flex_shrink_0()
                                         .px_1p5()
@@ -1794,16 +1894,15 @@ impl Render for NeonePlayApp {
                                                 theme.pill_bg
                                             })
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toast = None;
-                                            cx.notify();
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dismiss_toast(tid, cx);
                                         }))
                                         .child("×"),
                                 )
                                 .with_animation(toast_anim_id, transition_200ms(), |el, t| {
-                                    el.opacity(t).mb(px((1.0 - t) * -8.0))
-                                }),
-                        ),
+                                    el.opacity(t).mt(px((1.0 - t) * -8.0))
+                                })
+                        })),
                 )
             })
     }

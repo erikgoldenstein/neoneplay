@@ -48,10 +48,11 @@ pub enum MenuTab {
     Workflows,
     Ontologies,
     Workspace,
+    UiSettings,
 }
 
 impl MenuTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Servers,
         Self::Create,
         Self::Events,
@@ -59,6 +60,7 @@ impl MenuTab {
         Self::Workflows,
         Self::Ontologies,
         Self::Workspace,
+        Self::UiSettings,
     ];
 
     pub fn label(self) -> &'static str {
@@ -70,6 +72,7 @@ impl MenuTab {
             Self::Workflows => "Workflows",
             Self::Ontologies => "Ontologies",
             Self::Workspace => "Workspace",
+            Self::UiSettings => "UI Settings",
         }
     }
 
@@ -81,7 +84,8 @@ impl MenuTab {
             Self::History => "Track live changes, field diffs, snapshots, and server Audit Trails",
             Self::Workflows => "Action Requests, Subscriptions, Access Delegations & Verifications",
             Self::Ontologies => "Select ONE Record versions and load custom .ttl extension ontologies",
-            Self::Workspace => "Save or restore canvas networks, proxy routing, and appearance",
+            Self::Workspace => "Save or restore canvas networks and configure proxy routing",
+            Self::UiSettings => "Customize appearance, notification auto-dismiss timing, and UI preferences",
         }
     }
 }
@@ -841,12 +845,31 @@ pub fn export_canvas_document(
     }
 }
 
-/// Toast notification banner displayed briefly at bottom-center.
+/// Toast notification banner displayed at top-right below the header.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToastMessage {
     pub id: Uuid,
     pub text: String,
     pub is_error: bool,
+    #[serde(skip)]
+    pub hovered: bool,
+    #[serde(skip)]
+    pub timer_seq: u64,
+}
+
+pub const MIN_NOTIFICATION_TIMEOUT_SECS: u64 = 1;
+pub const MAX_NOTIFICATION_TIMEOUT_SECS: u64 = 300;
+
+/// Parse and validate a user-entered notification auto-dismiss duration (in seconds).
+pub fn parse_notification_timeout_secs(raw: &str) -> Result<u64, &'static str> {
+    let trimmed = raw.trim().trim_end_matches('s').trim();
+    let secs = trimmed
+        .parse::<u64>()
+        .map_err(|_| "Enter a whole number of seconds (1–300)")?;
+    if !(MIN_NOTIFICATION_TIMEOUT_SECS..=MAX_NOTIFICATION_TIMEOUT_SECS).contains(&secs) {
+        return Err("Notification duration must be between 1 and 300 seconds");
+    }
+    Ok(secs)
 }
 
 /// Cached per-session ONE Record 2.3.0 operational state for modals.
@@ -1059,5 +1082,17 @@ mod tests {
             is_added: false,
         };
         assert_eq!(format_display_value(&row), "KGM");
+    }
+
+    #[test]
+    fn parses_and_validates_notification_timeout_secs() {
+        assert_eq!(parse_notification_timeout_secs("10"), Ok(10));
+        assert_eq!(parse_notification_timeout_secs(" 15s "), Ok(15));
+        assert_eq!(parse_notification_timeout_secs("1"), Ok(1));
+        assert_eq!(parse_notification_timeout_secs("300"), Ok(300));
+        assert!(parse_notification_timeout_secs("0").is_err());
+        assert!(parse_notification_timeout_secs("301").is_err());
+        assert!(parse_notification_timeout_secs("-5").is_err());
+        assert!(parse_notification_timeout_secs("abc").is_err());
     }
 }
