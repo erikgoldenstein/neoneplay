@@ -129,10 +129,20 @@ pub struct LoNodeState {
     pub expand_anim_seq: u64,
     /// Monotonic z-order so clicked/dragged cards always render on top.
     pub z_index: u64,
+    /// Pre-formatted display strings cached on load so pan/drag/zoom frames avoid per-frame parsing.
+    pub short_id_cached: String,
+    pub type_short_cached: String,
+    pub last_mod_short_cached: Option<String>,
+    pub host_fallback_cached: String,
 }
 
 impl LoNodeState {
     pub fn new(uri: String, position: CanvasPoint) -> Self {
+        let short_id_cached = short_uri_tail(&uri);
+        let host_fallback_cached = url::Url::parse(&uri)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_else(|| "Unknown Server".into());
         Self {
             uri,
             position,
@@ -150,19 +160,34 @@ impl LoNodeState {
             prev_body_height: 0.0,
             expand_anim_seq: 0,
             z_index: 0,
+            short_id_cached,
+            type_short_cached: "...".to_string(),
+            last_mod_short_cached: None,
+            host_fallback_cached,
         }
     }
 
-    pub fn type_short_name(&self) -> String {
-        self.response
+    /// Recompute cached display strings after `response` changes (avoids per-frame RFC3339/IRI parsing).
+    pub fn refresh_cached_display(&mut self) {
+        self.type_short_cached = self
+            .response
             .as_ref()
             .and_then(|r| r.type_iri.as_deref())
             .map(short_iri_name)
-            .unwrap_or_else(|| "...".to_string())
+            .unwrap_or_else(|| "...".to_string());
+        self.last_mod_short_cached = self
+            .response
+            .as_ref()
+            .and_then(|r| r.last_modified.as_deref())
+            .map(format_timestamp_short);
     }
 
-    pub fn short_id(&self) -> String {
-        short_uri_tail(&self.uri)
+    pub fn type_short_name(&self) -> &str {
+        &self.type_short_cached
+    }
+
+    pub fn short_id(&self) -> &str {
+        &self.short_id_cached
     }
 
     pub fn is_older_revision(&self) -> bool {
@@ -260,6 +285,14 @@ pub fn format_display_value(row: &PropertyRow) -> String {
     } else {
         row.value.clone()
     }
+}
+
+/// Quantize `16.0 * zoom` to 0.5px buckets so continuous wheel/pinch zoom reuses
+/// glyph shaping & texture atlas entries instead of thrashing on every fractional float.
+#[inline]
+pub fn quantize_rem_size_px(zoom: f32) -> f32 {
+    let raw = (16.0 * zoom).clamp(4.0, 48.0);
+    (raw * 2.0).round() * 0.5
 }
 
 /// Ensure a viewport has finite coordinates and a safe, clamped zoom in `MIN_ZOOM..=MAX_ZOOM`.
@@ -1094,5 +1127,14 @@ mod tests {
         assert!(parse_notification_timeout_secs("301").is_err());
         assert!(parse_notification_timeout_secs("-5").is_err());
         assert!(parse_notification_timeout_secs("abc").is_err());
+    }
+
+    #[test]
+    fn quantizes_rem_size_to_half_pixel_steps() {
+        assert_eq!(quantize_rem_size_px(1.0), 16.0);
+        assert_eq!(quantize_rem_size_px(1.01), 16.0);
+        assert_eq!(quantize_rem_size_px(1.02), 16.5);
+        assert_eq!(quantize_rem_size_px(0.1), 4.0);
+        assert_eq!(quantize_rem_size_px(5.0), 48.0);
     }
 }

@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod header;
+pub mod icons;
 pub mod modals;
 pub mod runtime;
 pub mod shadcn;
@@ -146,6 +147,7 @@ pub struct NeonePlayApp {
     pub watch_anim_seq: u64,
     pub live_watch_gen: u64,
     pub viewport_save_seq: u64,
+    pub viewport_save_pending: bool,
     pub theme_anim_seq: u64,
     pub history_mode: HistoryViewMode,
     pub workflow_tab: WorkflowSubTab,
@@ -284,6 +286,7 @@ impl NeonePlayApp {
             watch_anim_seq: 0,
             live_watch_gen: 0,
             viewport_save_seq: 0,
+            viewport_save_pending: false,
             theme_anim_seq: 0,
             history_mode: HistoryViewMode::AllOpenData,
             workflow_tab: WorkflowSubTab::ActionRequests,
@@ -330,19 +333,35 @@ impl NeonePlayApp {
         }
     }
 
-    /// Debounced viewport persistence so continuous wheel/pinch zoom always saves its final state.
+    /// Debounced viewport persistence so continuous wheel/pinch zoom keeps at most one timer task.
     pub fn schedule_viewport_persist(&mut self, cx: &mut Context<Self>) {
         self.viewport_save_seq = self.viewport_save_seq.wrapping_add(1);
-        let seq = self.viewport_save_seq;
+        if self.viewport_save_pending {
+            return;
+        }
+        self.viewport_save_pending = true;
+        let mut last_seq = self.viewport_save_seq;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(400))
-                .await;
-            let _ = this.update(cx, |app, _| {
-                if app.viewport_save_seq == seq {
-                    app.persist_config();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let done = this
+                    .update(cx, |app, _| {
+                        if app.viewport_save_seq == last_seq {
+                            app.viewport_save_pending = false;
+                            app.persist_config();
+                            true
+                        } else {
+                            last_seq = app.viewport_save_seq;
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
                 }
-            });
+            }
         })
         .detach();
     }
@@ -1041,6 +1060,7 @@ impl NeonePlayApp {
                             node.links = links;
                             node.response = Some(resp);
                             node.error = None;
+                            node.refresh_cached_display();
                         }
                         Err(e) => {
                             let is_404 = matches!(
@@ -1942,8 +1962,11 @@ impl Render for NeonePlayApp {
                                         .id(dismiss_id)
                                         .cursor_pointer()
                                         .flex_shrink_0()
-                                        .px_1p5()
+                                        .size(px(22.0))
                                         .rounded_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .hover(|s| {
                                             s.bg(if toast.is_error {
                                                 theme.danger_soft
@@ -1954,7 +1977,15 @@ impl Render for NeonePlayApp {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dismiss_toast(tid, cx);
                                         }))
-                                        .child("×"),
+                                        .child(crate::icons::icon_px(
+                                            crate::icons::Icon::Close,
+                                            13.0,
+                                            if toast.is_error {
+                                                rgb(0xffffff)
+                                            } else {
+                                                theme.text_secondary
+                                            },
+                                        )),
                                 )
                                 .with_animation(toast_anim_id, transition_200ms(), |el, t| {
                                     el.opacity(t).mt(px((1.0 - t) * -8.0))

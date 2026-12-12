@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId,
@@ -15,10 +16,11 @@ use neoneplay_core::{
 use neoneplay_ontology::XSD_NS;
 
 use crate::NeonePlayApp;
+use crate::icons::{Icon, icon_px, icon_rem};
 use crate::state::{
     CARD_WIDTH, ExpansionState, HEADER_HEIGHT, HistoryViewMode, LoNodeState, MenuTab,
     compute_edge_geometry, compute_floating_edge_anchors, compute_self_loop_anchors,
-    fit_viewport_to_nodes, format_display_value, format_timestamp_short, is_rect_in_viewport,
+    fit_viewport_to_nodes, format_display_value, is_rect_in_viewport, quantize_rem_size_px,
     sanitize_viewport, short_iri_name, short_uri_tail, zoom_viewport_at,
 };
 use crate::theme::{parse_hex_color, transition_200ms};
@@ -51,7 +53,7 @@ struct RemSizeScope {
 impl RemSizeScope {
     fn scaled(zoom: f32, child: impl IntoElement) -> Self {
         Self {
-            rem_size: px((16.0 * zoom).clamp(4.0, 48.0)),
+            rem_size: px(quantize_rem_size_px(zoom)),
             zoom,
             measure: None,
             child: child.into_any_element(),
@@ -62,12 +64,13 @@ impl RemSizeScope {
         zoom: f32,
         uri: String,
         heights: CardHeightMap,
+        measure_enabled: bool,
         child: impl IntoElement,
     ) -> Self {
         Self {
-            rem_size: px((16.0 * zoom).clamp(4.0, 48.0)),
+            rem_size: px(quantize_rem_size_px(zoom)),
             zoom,
-            measure: Some(CardMeasure { uri, heights }),
+            measure: measure_enabled.then_some(CardMeasure { uri, heights }),
             child: child.into_any_element(),
         }
     }
@@ -113,7 +116,7 @@ impl Element for RemSizeScope {
                 let world_h = (h_px / self.zoom).max(60.0);
                 let mut map = m.heights.borrow_mut();
                 let prev = map.get(&m.uri).copied().unwrap_or(0.0);
-                if (prev - world_h).abs() > 0.5 {
+                if (prev - world_h).abs() > 1.5 {
                     map.insert(m.uri.clone(), world_h);
                     window.request_animation_frame();
                 }
@@ -140,22 +143,19 @@ impl Element for RemSizeScope {
     }
 }
 
-/// Helper to draw a small filled circle using a 12-segment polygon (native + WASM).
+/// Draw a filled circular dot using a single rounded GPU quad (no CPU polygon tessellation).
+#[inline]
 fn paint_filled_dot(window: &mut Window, cx: f32, cy: f32, radius: f32, color: gpui::Rgba) {
-    const SEGMENTS: usize = 12;
-    let mut pts = Vec::with_capacity(SEGMENTS);
-    for i in 0..SEGMENTS {
-        let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
-        pts.push(point(
-            px(cx + radius * angle.cos()),
-            px(cy + radius * angle.sin()),
-        ));
-    }
-    let mut builder = PathBuilder::fill();
-    builder.add_polygon(&pts, true);
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
+    let d = radius * 2.0;
+    let mut quad = gpui::fill(
+        gpui::Bounds {
+            origin: point(px(cx - radius), px(cy - radius)),
+            size: gpui::size(px(d), px(d)),
+        },
+        color,
+    );
+    quad.corner_radii = gpui::Corners::all(px(radius));
+    window.paint_quad(quad);
 }
 
 impl NeonePlayApp {
@@ -317,7 +317,6 @@ impl NeonePlayApp {
                                 } else {
                                     theme.card_border
                                 })
-                                .shadow_xs()
                                 .flex()
                                 .items_center()
                                 .text_xs()
@@ -337,29 +336,38 @@ impl NeonePlayApp {
             Vec::new()
         };
 
+        // Pre-parse configured server colors once per frame instead of per card & minimap item
+        let server_styles: Vec<(&neoneplay_auth::ServerConfig, gpui::Rgba)> = self
+            .config
+            .servers
+            .iter()
+            .map(|s| (s, parse_hex_color(&s.color)))
+            .collect();
+
         // Z-ordered, viewport-culled LOCard nodes (active/dragged cards render on top!)
-        let mut node_order: Vec<(u64, String)> = self
+        let mut node_order: Vec<(u64, &str)> = self
             .nodes
             .iter()
-            .map(|(uri, n)| (n.z_index, uri.clone()))
+            .map(|(uri, n)| (n.z_index, uri.as_str()))
             .collect();
-        node_order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        node_order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
         let is_empty_canvas = node_order.is_empty();
+        let is_interacting = self.dragging_node.is_some() || self.panning_canvas.is_some();
         let dragging_uri = self.dragging_node.as_ref().map(|(u, _, _)| u.as_str());
         let card_elements: Vec<_> = node_order
             .iter()
             .filter_map(|(_, uri)| {
-                let node = self.nodes.get(uri)?;
+                let node = self.nodes.get(*uri)?;
                 let sx = node.position.x * viewport.zoom + viewport.x;
                 let sy = node.position.y * viewport.zoom + viewport.y;
                 let scaled_w = CARD_WIDTH * viewport.zoom;
                 // Conservative cull height when unmeasured so expanded cards above the viewport aren't skipped
-                let is_measured = self.measured_card_heights.borrow().contains_key(uri);
+                let is_measured = self.measured_card_heights.borrow().contains_key(*uri);
                 let cull_world_h = self.node_world_height(uri, node)
                     + if is_measured { 0.0 } else { 140.0 };
                 let scaled_h = cull_world_h * viewport.zoom;
-                let is_dragging = dragging_uri == Some(uri.as_str());
+                let is_dragging = dragging_uri == Some(*uri);
                 if !is_dragging
                     && !is_rect_in_viewport(sx, sy, scaled_w, scaled_h, vw, vh, CULL_MARGIN)
                 {
@@ -372,12 +380,19 @@ impl NeonePlayApp {
                             .rows
                             .iter()
                             .any(|r| r.value.to_lowercase().contains(&search_filter)));
-                let card_el = self.render_lo_card(node, highlighted, cx);
+                let card_el = self.render_lo_card(
+                    node,
+                    highlighted,
+                    is_interacting,
+                    &server_styles,
+                    cx,
+                );
                 Some(
                     RemSizeScope::measured_card(
                         viewport.zoom,
                         node.uri.clone(),
                         self.measured_card_heights.clone(),
+                        !is_interacting,
                         card_el,
                     )
                     .into_any_element(),
@@ -402,6 +417,9 @@ impl NeonePlayApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if this.active_menu.is_some() || this.closing_menu.is_some() {
+                        return;
+                    }
                     let mx: f32 = event.position.x.into();
                     let my: f32 = event.position.y.into();
                     if this.add_node_mode {
@@ -450,6 +468,9 @@ impl NeonePlayApp {
             // Smooth mouse-cursor-anchored multiplicative zoom for pointer wheel/trackpad,
             // and natural panning for touchscreen scroll gestures!
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                if this.active_menu.is_some() || this.closing_menu.is_some() {
+                    return;
+                }
                 if event.source == ScrollSource::Touch {
                     let (dx, dy) = match event.delta {
                         gpui::ScrollDelta::Lines(p) => (p.x * 24.0, p.y * 24.0),
@@ -485,6 +506,9 @@ impl NeonePlayApp {
             }))
             // Native trackpad pinch-to-zoom anchored at pinch center
             .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                if this.active_menu.is_some() || this.closing_menu.is_some() {
+                    return;
+                }
                 if !event.delta.is_finite() || event.delta.abs() < 1e-5 {
                     return;
                 }
@@ -496,7 +520,7 @@ impl NeonePlayApp {
                     cx.notify();
                 }
             }))
-            // Layer 1: GPU-painted dotted grid + floating cubic Bézier edges + filled dart arrowheads
+            // Layer 1: GPU-painted hairline grid + batched cubic Bézier edges + filled dart arrowheads
             .child(
                 canvas(
                     |_, _, _| {},
@@ -507,78 +531,112 @@ impl NeonePlayApp {
                         let by: f32 = bounds.origin.y.into();
 
                         if !modal_open && viewport.zoom.is_finite() && viewport.zoom > 0.0 {
-                            // Scale grid spacing cleanly with zoom, doubling when zoomed far out
-                            let mut step = 32.0 * viewport.zoom;
-                            while step < 22.0 {
+                            // Hairline grid lines (~60 quads total vs thousands of individual dot quads)
+                            let mut step = 36.0 * viewport.zoom;
+                            while step < 28.0 {
                                 step *= 2.0;
                             }
-                            while step > 88.0 {
+                            while step > 96.0 {
                                 step *= 0.5;
                             }
-                            let dot_sz = (2.0 * viewport.zoom).clamp(1.25, 2.5);
+                            let line_color = gpui::Rgba {
+                                r: dot_color.r,
+                                g: dot_color.g,
+                                b: dot_color.b,
+                                a: dot_color.a * 0.45,
+                            };
                             let ox = viewport.x.rem_euclid(step);
                             let oy = viewport.y.rem_euclid(step);
 
+                            let mut x = ox;
+                            while x < bw {
+                                window.paint_quad(gpui::fill(
+                                    gpui::Bounds {
+                                        origin: point(px(bx + x), px(by)),
+                                        size: gpui::size(px(1.0), px(bh)),
+                                    },
+                                    line_color,
+                                ));
+                                x += step;
+                            }
                             let mut y = oy;
                             while y < bh {
-                                let mut x = ox;
-                                while x < bw {
-                                    let dot_bounds = gpui::Bounds {
-                                        origin: point(px(bx + x), px(by + y)),
-                                        size: gpui::size(px(dot_sz), px(dot_sz)),
-                                    };
-                                    window.paint_quad(gpui::fill(dot_bounds, dot_color));
-                                    x += step;
-                                }
+                                window.paint_quad(gpui::fill(
+                                    gpui::Bounds {
+                                        origin: point(px(bx), px(by + y)),
+                                        size: gpui::size(px(bw), px(1.0)),
+                                    },
+                                    line_color,
+                                ));
                                 y += step;
                             }
                         }
 
-                        // Draw floating cubic Bézier edges, origin anchor dots, and filled dart arrowheads
-                        for (geom, is_active) in &paint_edges {
-                            let color = if *is_active {
-                                edge_active_stroke
-                            } else {
-                                edge_stroke
-                            };
-                            let stroke_w = if *is_active {
-                                geom.stroke_width * 1.2
-                            } else {
-                                geom.stroke_width
-                            };
+                        // Batch edge strokes and filled dart arrowheads by active state (at most 4 GPU paths!)
+                        if let Some((first_geom, _)) = paint_edges.first() {
+                            let base_w = first_geom.stroke_width;
+                            let mut inactive_strokes = PathBuilder::stroke(px(base_w));
+                            let mut active_strokes = PathBuilder::stroke(px(base_w * 1.2));
+                            let mut inactive_arrows = PathBuilder::fill();
+                            let mut active_arrows = PathBuilder::fill();
+                            let mut has_inactive = false;
+                            let mut has_active = false;
 
-                            let p0 = point(px(bx + geom.p0.0), px(by + geom.p0.1));
-                            let c1 = point(px(bx + geom.ctrl1.0), px(by + geom.ctrl1.1));
-                            let c2 = point(px(bx + geom.ctrl2.0), px(by + geom.ctrl2.1));
-                            let end = point(px(bx + geom.line_end.0), px(by + geom.line_end.1));
+                            for (geom, is_active) in &paint_edges {
+                                let p0 = point(px(bx + geom.p0.0), px(by + geom.p0.1));
+                                let c1 = point(px(bx + geom.ctrl1.0), px(by + geom.ctrl1.1));
+                                let c2 = point(px(bx + geom.ctrl2.0), px(by + geom.ctrl2.1));
+                                let end =
+                                    point(px(bx + geom.line_end.0), px(by + geom.line_end.1));
+                                let dart = [
+                                    point(px(bx + geom.tip.0), px(by + geom.tip.1)),
+                                    point(px(bx + geom.arrow_left.0), px(by + geom.arrow_left.1)),
+                                    point(
+                                        px(bx + geom.arrow_notch.0),
+                                        px(by + geom.arrow_notch.1),
+                                    ),
+                                    point(px(bx + geom.arrow_right.0), px(by + geom.arrow_right.1)),
+                                ];
 
-                            let mut builder = PathBuilder::stroke(px(stroke_w));
-                            builder.move_to(p0);
-                            builder.cubic_bezier_to(end, c1, c2);
-                            if let Ok(path) = builder.build() {
-                                window.paint_path(path, color);
+                                let color = if *is_active {
+                                    has_active = true;
+                                    active_strokes.move_to(p0);
+                                    active_strokes.cubic_bezier_to(end, c1, c2);
+                                    active_arrows.add_polygon(&dart, true);
+                                    edge_active_stroke
+                                } else {
+                                    has_inactive = true;
+                                    inactive_strokes.move_to(p0);
+                                    inactive_strokes.cubic_bezier_to(end, c1, c2);
+                                    inactive_arrows.add_polygon(&dart, true);
+                                    edge_stroke
+                                };
+
+                                // Crisp source anchor dot (single rounded GPU quad)
+                                paint_filled_dot(
+                                    window,
+                                    bx + geom.p0.0,
+                                    by + geom.p0.1,
+                                    geom.dot_radius,
+                                    color,
+                                );
                             }
 
-                            // Crisp source anchor dot
-                            paint_filled_dot(
-                                window,
-                                bx + geom.p0.0,
-                                by + geom.p0.1,
-                                geom.dot_radius,
-                                color,
-                            );
-
-                            // Crisp filled dart arrowhead aligned to exact arrival tangent
-                            let dart = [
-                                point(px(bx + geom.tip.0), px(by + geom.tip.1)),
-                                point(px(bx + geom.arrow_left.0), px(by + geom.arrow_left.1)),
-                                point(px(bx + geom.arrow_notch.0), px(by + geom.arrow_notch.1)),
-                                point(px(bx + geom.arrow_right.0), px(by + geom.arrow_right.1)),
-                            ];
-                            let mut arrow = PathBuilder::fill();
-                            arrow.add_polygon(&dart, true);
-                            if let Ok(path) = arrow.build() {
-                                window.paint_path(path, color);
+                            if has_inactive {
+                                if let Ok(path) = inactive_strokes.build() {
+                                    window.paint_path(path, edge_stroke);
+                                }
+                                if let Ok(path) = inactive_arrows.build() {
+                                    window.paint_path(path, edge_stroke);
+                                }
+                            }
+                            if has_active {
+                                if let Ok(path) = active_strokes.build() {
+                                    window.paint_path(path, edge_active_stroke);
+                                }
+                                if let Ok(path) = active_arrows.build() {
+                                    window.paint_path(path, edge_active_stroke);
+                                }
                             }
                         }
                     },
@@ -717,7 +775,7 @@ impl NeonePlayApp {
                                     cx.notify();
                                 }
                             }))
-                            .child("+"),
+                            .child(icon_px(Icon::Plus, 14.0, theme.text_primary)),
                     )
                     .child(
                         div()
@@ -756,9 +814,6 @@ impl NeonePlayApp {
                             .h(px(28.0))
                             .rounded_lg()
                             .hover(|s| s.bg(theme.pill_bg))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -773,7 +828,7 @@ impl NeonePlayApp {
                                     cx.notify();
                                 }
                             }))
-                            .child("−"),
+                            .child(icon_px(Icon::Minus, 14.0, theme.text_primary)),
                     )
                     .when(!self.nodes.is_empty(), |el| {
                         el.child(div().w(px(28.0)).h(px(1.0)).my_0p5().bg(theme.card_border))
@@ -812,11 +867,17 @@ impl NeonePlayApp {
             )
             // Layer 6: Auto-fitted interactive MiniMap with live viewport lens
             .when(!self.nodes.is_empty(), |el| {
-                el.child(self.render_minimap(vw, vh, cx))
+                el.child(self.render_minimap(vw, vh, &server_styles, cx))
             })
     }
 
-    fn render_minimap(&self, vw: f32, vh: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_minimap(
+        &self,
+        vw: f32,
+        vh: f32,
+        server_styles: &[(&neoneplay_auth::ServerConfig, gpui::Rgba)],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme();
         let viewport = self.viewport;
         const MAP_W: f32 = 176.0;
@@ -841,9 +902,10 @@ impl NeonePlayApp {
             min_y = min_y.min(n.position.y);
             max_x = max_x.max(n.position.x + CARD_WIDTH);
             max_y = max_y.max(n.position.y + h);
-            let color = self
-                .find_server_for_uri(uri)
-                .map(|s| parse_hex_color(&s.color))
+            let color = server_styles
+                .iter()
+                .find(|(s, _)| s.matches_uri(uri))
+                .map(|(_, c)| *c)
                 .unwrap_or(theme.accent);
             mini_nodes.push((n.position.x, n.position.y, CARD_WIDTH, h, color));
         }
@@ -940,48 +1002,48 @@ impl NeonePlayApp {
         &self,
         node: &LoNodeState,
         highlighted: bool,
+        is_interacting: bool,
+        server_styles: &[(&neoneplay_auth::ServerConfig, gpui::Rgba)],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme();
-        let server = self.find_server_for_uri(&node.uri);
-        let stripe_color = server
-            .map(|s| parse_hex_color(&s.color))
+        let matched_server = server_styles
+            .iter()
+            .find(|(s, _)| s.matches_uri(&node.uri));
+        let stripe_color = matched_server
+            .map(|(_, c)| *c)
             .unwrap_or(theme.accent);
-        let org_name = server
-            .map(|s| s.org_name.clone())
-            .unwrap_or_else(|| {
-                url::Url::parse(&node.uri)
-                    .ok()
-                    .and_then(|u| u.host_str().map(ToString::to_string))
-                    .unwrap_or_else(|| "Unknown Server".into())
-            });
+        let org_name = matched_server
+            .map(|(s, _)| s.org_name.clone())
+            .unwrap_or_else(|| node.host_fallback_cached.clone());
 
         let sx = node.position.x * self.viewport.zoom + self.viewport.x;
         let sy = node.position.y * self.viewport.zoom + self.viewport.y;
         let is_selected = self.hub.selected_nodes.contains(&node.uri);
         let is_focused_card = self.hub.selected_lo_uri.as_deref() == Some(node.uri.as_str());
 
-        let uri_card_focus = node.uri.clone();
-        let uri_drag = node.uri.clone();
-        let uri_copy = node.uri.clone();
-        let uri_expand = node.uri.clone();
-        let uri_links = node.uri.clone();
-        let uri_reload = node.uri.clone();
-        let uri_events = node.uri.clone();
-        let uri_edit = node.uri.clone();
-        let uri_revert = node.uri.clone();
-        let uri_delete = node.uri.clone();
-        let uri_delete_err = node.uri.clone();
-        let uri_audit = node.uri.clone();
-        let uri_history = node.uri.clone();
-        let uri_history_rev = node.uri.clone();
-        let uri_history_diff = node.uri.clone();
-        let uri_select = node.uri.clone();
-        let uri_add_toggle = node.uri.clone();
+        let uri_arc: Arc<str> = Arc::from(node.uri.as_str());
+        let uri_card_focus = uri_arc.clone();
+        let uri_drag = uri_arc.clone();
+        let uri_copy = uri_arc.clone();
+        let uri_expand = uri_arc.clone();
+        let uri_links = uri_arc.clone();
+        let uri_reload = uri_arc.clone();
+        let uri_events = uri_arc.clone();
+        let uri_edit = uri_arc.clone();
+        let uri_revert = uri_arc.clone();
+        let uri_delete = uri_arc.clone();
+        let uri_delete_err = uri_arc.clone();
+        let uri_audit = uri_arc.clone();
+        let uri_history = uri_arc.clone();
+        let uri_history_rev = uri_arc.clone();
+        let uri_history_diff = uri_arc.clone();
+        let uri_select = uri_arc.clone();
+        let uri_add_toggle = uri_arc.clone();
         let diff_count = node.last_diffs.len();
         let staged_count = node.staged_changes.len();
 
-        let type_name = node.type_short_name();
+        let type_name = node.type_short_name().to_string();
         let rev_label = node
             .response
             .as_ref()
@@ -993,11 +1055,7 @@ impl NeonePlayApp {
                     format!("v{r}")
                 }
             });
-        let last_mod_short = node
-            .response
-            .as_ref()
-            .and_then(|r| r.last_modified.as_deref())
-            .map(format_timestamp_short);
+        let last_mod_short = node.last_mod_short_cached.clone();
         let link_count = node.links.len();
         let is_older = node.is_older_revision();
         let expansion = node.expansion;
@@ -1030,7 +1088,8 @@ impl NeonePlayApp {
             .bg(theme.card_bg)
             .border(border_w)
             .border_color(border_color)
-            .shadow_lg()
+            .when(is_interacting, |el| el.shadow_sm())
+            .when(!is_interacting, |el| el.shadow_md())
             .overflow_hidden()
             // Never let clicks inside a card pan the canvas underneath
             .on_mouse_down(
@@ -1039,9 +1098,9 @@ impl NeonePlayApp {
                     cx.stop_propagation();
                     let moved_front = this.bring_node_to_front(&uri_card_focus);
                     let changed_sel =
-                        this.hub.selected_lo_uri.as_deref() != Some(uri_card_focus.as_str());
+                        this.hub.selected_lo_uri.as_deref() != Some(uri_card_focus.as_ref());
                     if changed_sel {
-                        this.hub.selected_lo_uri = Some(uri_card_focus.clone());
+                        this.hub.selected_lo_uri = Some(uri_card_focus.to_string());
                     }
                     if moved_front || changed_sel {
                         cx.notify();
@@ -1068,18 +1127,18 @@ impl NeonePlayApp {
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             this.bring_node_to_front(&uri_drag);
-                            this.hub.selected_lo_uri = Some(uri_drag.clone());
+                            this.hub.selected_lo_uri = Some(uri_drag.to_string());
                             if event.click_count >= 2 {
                                 this.toggle_card_expansion(&uri_drag, cx);
                                 return;
                             }
                             let mx: f32 = event.position.x.into();
                             let my: f32 = event.position.y.into();
-                            if let Some(n) = this.nodes.get(&uri_drag) {
+                            if let Some(n) = this.nodes.get(uri_drag.as_ref()) {
                                 let world_x = (mx - this.viewport.x) / this.viewport.zoom;
                                 let world_y = (my - this.viewport.y) / this.viewport.zoom;
                                 this.dragging_node = Some((
-                                    uri_drag.clone(),
+                                    uri_drag.to_string(),
                                     world_x - n.position.x,
                                     world_y - n.position.y,
                                 ));
@@ -1146,15 +1205,21 @@ impl NeonePlayApp {
                                                         if !this
                                                             .hub
                                                             .selected_nodes
-                                                            .remove(&uri_select)
+                                                            .remove(uri_select.as_ref())
                                                         {
                                                             this.hub
                                                                 .selected_nodes
-                                                                .insert(uri_select.clone());
+                                                                .insert(uri_select.to_string());
                                                         }
                                                         cx.notify();
                                                     }))
-                                                    .child(if is_selected { "✓" } else { "" }),
+                                                    .when(is_selected, |el| {
+                                                        el.child(icon_rem(
+                                                            Icon::Check,
+                                                            11.0,
+                                                            rgb(0xffffff),
+                                                        ))
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -1207,7 +1272,7 @@ impl NeonePlayApp {
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.hub.selected_lo_uri =
-                                                                    Some(uri_history_diff.clone());
+                                                                    Some(uri_history_diff.to_string());
                                                                 this.history_mode =
                                                                     HistoryViewMode::SelectedItem;
                                                                 this.open_menu(
@@ -1255,7 +1320,7 @@ impl NeonePlayApp {
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.hub.selected_lo_uri =
-                                                                    Some(uri_history_rev.clone());
+                                                                    Some(uri_history_rev.to_string());
                                                                 this.history_mode =
                                                                     HistoryViewMode::SelectedItem;
                                                                 this.open_menu(
@@ -1293,9 +1358,18 @@ impl NeonePlayApp {
                                                         |_, _, cx| cx.stop_propagation(),
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.fetch_lo(uri_reload.clone(), None, cx);
+                                                        this.fetch_lo(uri_reload.to_string(), None, cx);
                                                     }))
-                                                    .child(if node.loading { "…" } else { "↻" }),
+                                                    .child(if node.loading {
+                                                        div().child("…").into_any_element()
+                                                    } else {
+                                                        icon_rem(
+                                                            Icon::Refresh,
+                                                            13.0,
+                                                            theme.text_secondary,
+                                                        )
+                                                        .into_any_element()
+                                                    }),
                                             )
                                             .when(node.error.is_some(), |el| {
                                                 el.child(
@@ -1311,10 +1385,7 @@ impl NeonePlayApp {
                                                         .border_color(theme.danger)
                                                         .hover(|s| {
                                                             s.bg(theme.danger)
-                                                                .text_color(rgb(0xffffff))
                                                         })
-                                                        .text_xs()
-                                                        .text_color(theme.danger_text)
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -1330,7 +1401,11 @@ impl NeonePlayApp {
                                                                 );
                                                             },
                                                         ))
-                                                        .child("×"),
+                                                        .child(icon_rem(
+                                                            Icon::Close,
+                                                            12.0,
+                                                            theme.danger_text,
+                                                        )),
                                                 )
                                             }),
                                     ),
@@ -1389,7 +1464,7 @@ impl NeonePlayApp {
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    uri_copy.clone(),
+                                                    uri_copy.to_string(),
                                                 ));
                                                 this.show_toast(
                                                     "Copied URI to clipboard",
@@ -1397,7 +1472,7 @@ impl NeonePlayApp {
                                                     cx,
                                                 );
                                             }))
-                                            .child(node.short_id()),
+                                            .child(node.short_id().to_string()),
                                     ),
                             )
                             // Row 3: Timestamp / Error + Inline Links Action + Expand Toggle
@@ -1455,6 +1530,9 @@ impl NeonePlayApp {
                                                         .text_xs()
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme.accent_text)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
                                                         .whitespace_nowrap()
                                                         .on_mouse_down(
                                                             MouseButton::Left,
@@ -1468,10 +1546,15 @@ impl NeonePlayApp {
                                                             },
                                                         ))
                                                         .child(if link_count == 1 {
-                                                            "1 link ↗".to_string()
+                                                            "1 link".to_string()
                                                         } else {
-                                                            format!("{link_count} links ↗")
-                                                        }),
+                                                            format!("{link_count} links")
+                                                        })
+                                                        .child(icon_rem(
+                                                            Icon::ArrowUpRight,
+                                                            11.0,
+                                                            theme.accent_text,
+                                                        )),
                                                 )
                                             })
                                             .child(
@@ -1490,6 +1573,9 @@ impl NeonePlayApp {
                                                     .text_xs()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme.text_secondary)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
                                                     .whitespace_nowrap()
                                                     .on_mouse_down(
                                                         MouseButton::Left,
@@ -1499,10 +1585,20 @@ impl NeonePlayApp {
                                                         this.toggle_card_expansion(&uri_expand, cx);
                                                     }))
                                                     .child(match expansion {
-                                                        ExpansionState::Closed => "Details ▾",
-                                                        ExpansionState::Folded => "More ▾",
-                                                        ExpansionState::Expanded => "Hide ▴",
-                                                    }),
+                                                        ExpansionState::Closed => "Details",
+                                                        ExpansionState::Folded => "More",
+                                                        ExpansionState::Expanded => "Hide",
+                                                    })
+                                                    .child(icon_rem(
+                                                        match expansion {
+                                                            ExpansionState::Expanded => {
+                                                                Icon::ChevronUp
+                                                            }
+                                                            _ => Icon::ChevronDown,
+                                                        },
+                                                        12.0,
+                                                        theme.text_secondary,
+                                                    )),
                                             ),
                                     ),
                             ),
@@ -1681,7 +1777,11 @@ impl NeonePlayApp {
                                                         &undo_uri, &undo_key, cx,
                                                     );
                                                 }))
-                                                .child("×"),
+                                                .child(icon_rem(
+                                                    Icon::Close,
+                                                    11.0,
+                                                    theme.success_text,
+                                                )),
                                         )
                                 })),
                         )
@@ -1721,7 +1821,7 @@ impl NeonePlayApp {
                                         .gap_1()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_add_property(
-                                                uri_add_toggle.clone(),
+                                                uri_add_toggle.to_string(),
                                                 window,
                                                 cx,
                                             );
@@ -1764,7 +1864,7 @@ impl NeonePlayApp {
                                                     .text_color(theme.text_primary)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.load_events_for_lo(
-                                                            uri_events.clone(),
+                                                            uri_events.to_string(),
                                                             cx,
                                                         );
                                                     }))
@@ -1815,17 +1915,17 @@ impl NeonePlayApp {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let commit = this
                                                             .nodes
-                                                            .get(&uri_edit)
+                                                            .get(uri_edit.as_ref())
                                                             .map(|n| n.in_edit)
                                                             .unwrap_or(false);
                                                         if commit {
                                                             this.commit_staged_changes(
-                                                                uri_edit.clone(),
+                                                                uri_edit.to_string(),
                                                                 cx,
                                                             );
                                                         } else {
                                                             this.start_edit_node(
-                                                                uri_edit.clone(),
+                                                                uri_edit.to_string(),
                                                                 cx,
                                                             );
                                                         }
@@ -1889,7 +1989,7 @@ impl NeonePlayApp {
                                                     .text_color(theme.text_secondary)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.hub.selected_lo_uri =
-                                                            Some(uri_history.clone());
+                                                            Some(uri_history.to_string());
                                                         this.history_mode =
                                                             HistoryViewMode::SelectedItem;
                                                         this.open_menu(MenuTab::History, cx);
@@ -1920,7 +2020,7 @@ impl NeonePlayApp {
                                                             HistoryViewMode::ServerAuditTrail;
                                                         this.open_menu(MenuTab::History, cx);
                                                         this.load_audit_trail(
-                                                            uri_audit.clone(),
+                                                            uri_audit.to_string(),
                                                             cx,
                                                         );
                                                     }))
@@ -2158,12 +2258,13 @@ impl NeonePlayApp {
                                     .rounded_md()
                                     .bg(theme.accent)
                                     .hover(|s| s.bg(theme.accent_hover))
-                                    .text_color(rgb(0xffffff))
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.stage_edit_row(save_uri.clone(), &row_clone_save, cx);
                                     }))
-                                    .child("✓"),
+                                    .child(icon_rem(Icon::Check, 12.0, rgb(0xffffff))),
                             )
                             .child(
                                 div()
@@ -2175,12 +2276,14 @@ impl NeonePlayApp {
                                     .rounded_md()
                                     .bg(theme.pill_bg)
                                     .hover(|s| s.bg(theme.card_border))
-                                    .text_color(theme.text_secondary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.card_editor.editing_row = None;
                                         cx.notify();
                                     }))
-                                    .child("×"),
+                                    .child(icon_rem(Icon::Close, 12.0, theme.text_secondary)),
                             )
                             .into_any_element()
                     } else if row.is_external_lo && !is_staged_delete {
@@ -2223,7 +2326,9 @@ impl NeonePlayApp {
                                         theme.text_primary
                                     })
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .truncate()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.spawn_single_link(
                                             &src_uri,
@@ -2233,7 +2338,16 @@ impl NeonePlayApp {
                                             cx,
                                         );
                                     }))
-                                    .child(format!("{short_target} ↗")),
+                                    .child(div().min_w_0().truncate().child(short_target))
+                                    .child(icon_rem(
+                                        Icon::ArrowUpRight,
+                                        11.0,
+                                        if target_already_open {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text_secondary
+                                        },
+                                    )),
                             )
                             .into_any_element()
                     } else if is_code_list && !is_staged_delete && !is_staged_change {
@@ -2338,7 +2452,9 @@ impl NeonePlayApp {
                                                 .py_0p5()
                                                 .rounded_sm()
                                                 .hover(|s| s.bg(theme.pill_bg))
-                                                .text_color(theme.text_secondary)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.start_edit_row(
@@ -2350,7 +2466,11 @@ impl NeonePlayApp {
                                                         );
                                                     },
                                                 ))
-                                                .child("✎"),
+                                                .child(icon_rem(
+                                                    Icon::Pencil,
+                                                    12.0,
+                                                    theme.text_secondary,
+                                                )),
                                         )
                                     })
                                     .child(
@@ -2364,9 +2484,10 @@ impl NeonePlayApp {
                                             .rounded_sm()
                                             .hover(|s| {
                                                 s.bg(theme.danger_soft)
-                                                    .text_color(theme.danger_text)
                                             })
-                                            .text_color(theme.text_muted)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.stage_delete_row(
                                                     &del_uri,
@@ -2374,7 +2495,7 @@ impl NeonePlayApp {
                                                     cx,
                                                 );
                                             }))
-                                            .child("×"),
+                                            .child(icon_rem(Icon::Close, 12.0, theme.text_muted)),
                                     ),
                             )
                         }
