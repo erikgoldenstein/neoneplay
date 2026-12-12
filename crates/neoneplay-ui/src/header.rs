@@ -5,6 +5,7 @@ use gpui::{
 use neoneplay_core::{CanvasPoint, jsonld::is_valid_http_url};
 
 use crate::NeonePlayApp;
+use crate::icons::{Icon, icon_px};
 use crate::state::MenuTab;
 use crate::theme::{lerp_rgba, transition_smooth_240ms};
 
@@ -346,7 +347,7 @@ impl NeonePlayApp {
                     // Primary action: Create Logistics Object (+)
                     .child(self.header_icon_button(
                         "btn-add-lo",
-                        "+",
+                        Icon::Plus,
                         true,
                         self.active_menu == Some(MenuTab::Create),
                         false,
@@ -354,10 +355,10 @@ impl NeonePlayApp {
                             this.open_menu(MenuTab::Create, cx);
                         }),
                     ))
-                    // History & Live Changes (H + subtle notification dot when entries exist)
+                    // History & Live Changes (Clock + subtle notification dot when entries exist)
                     .child(self.header_icon_button(
                         "btn-history",
-                        "H",
+                        Icon::History,
                         false,
                         self.active_menu == Some(MenuTab::History),
                         history_count > 0,
@@ -368,7 +369,7 @@ impl NeonePlayApp {
                     // Unified Menu / Settings (Gear)
                     .child(self.header_icon_button(
                         "btn-server-mgr",
-                        "⚙",
+                        Icon::Settings,
                         false,
                         self.active_menu.is_some()
                             && self.active_menu != Some(MenuTab::Create)
@@ -381,7 +382,11 @@ impl NeonePlayApp {
                     // Dark / Light Mode Switch
                     .child(self.header_icon_button(
                         "btn-theme",
-                        if self.config.dark_mode { "☀" } else { "☾" },
+                        if self.config.dark_mode {
+                            Icon::Sun
+                        } else {
+                            Icon::Moon
+                        },
                         false,
                         false,
                         false,
@@ -395,7 +400,7 @@ impl NeonePlayApp {
     fn header_icon_button(
         &self,
         id: &'static str,
-        label: &'static str,
+        icon: Icon,
         primary: bool,
         active: bool,
         has_dot: bool,
@@ -439,14 +444,11 @@ impl NeonePlayApp {
             .border_1()
             .border_color(border)
             .hover(move |s| s.bg(hover_bg))
-            .text_color(text)
-            .text_sm()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
             .flex()
             .items_center()
             .justify_center()
             .on_click(on_click)
-            .child(label)
+            .child(icon_px(icon, 16.0, text))
             .when(has_dot, |el| {
                 el.child(
                     div()
