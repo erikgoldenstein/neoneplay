@@ -33,12 +33,26 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Behavior when left-dragging on empty canvas space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasDragMode {
+    /// Normal left-drag pans the canvas; Shift+left-drag selects multiple cards (default).
+    #[default]
+    PanDefaultShiftSelect,
+    /// Normal left-drag selects multiple cards; middle/right-drag or Alt/Ctrl+drag pans.
+    SelectDefault,
+}
+
 /// Complete persisted application configuration (survives restarts on native & web).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Interface theme preference: `system` (default), `light`, or `dark`.
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    /// Behavior when left-dragging on empty canvas space (defaults to pan + Shift-drag multi-select).
+    #[serde(default)]
+    pub canvas_drag_mode: CanvasDragMode,
     /// Legacy boolean kept in sync for backward compatibility with older configs.
     #[serde(default)]
     pub dark_mode: bool,
@@ -97,6 +111,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme_mode: ThemeMode::System,
+            canvas_drag_mode: CanvasDragMode::PanDefaultShiftSelect,
             dark_mode: false,
             notification_timeout_secs: DEFAULT_NOTIFICATION_TIMEOUT_SECS,
             search_linked_objects: false,
@@ -280,10 +295,12 @@ mod tests {
     fn app_config_roundtrips_json() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.theme_mode, ThemeMode::System);
+        assert_eq!(cfg.canvas_drag_mode, CanvasDragMode::PanDefaultShiftSelect);
         assert_eq!(cfg.notification_timeout_secs, 5);
         assert!(!cfg.search_linked_objects);
         assert_eq!(cfg.search_linked_depth, 3);
         cfg.theme_mode = ThemeMode::Dark;
+        cfg.canvas_drag_mode = CanvasDragMode::SelectDefault;
         cfg.dark_mode = true;
         cfg.notification_timeout_secs = 25;
         cfg.search_linked_objects = true;
@@ -296,6 +313,7 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.theme_mode, ThemeMode::Dark);
+        assert_eq!(decoded.canvas_drag_mode, CanvasDragMode::SelectDefault);
         assert!(decoded.dark_mode);
         assert_eq!(decoded.notification_timeout_secs, 25);
         assert!(decoded.search_linked_objects);
@@ -303,9 +321,13 @@ mod tests {
         assert_eq!(decoded.servers.len(), 1);
         assert!(decoded.servers[0].use_proxy);
 
-        // Legacy configs without new fields fall back to defaults (System theme, 5s timeout, linked search off, depth 3)
+        // Legacy configs without new fields fall back to defaults
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.theme_mode, ThemeMode::System);
+        assert_eq!(
+            legacy.canvas_drag_mode,
+            CanvasDragMode::PanDefaultShiftSelect
+        );
         assert_eq!(legacy.notification_timeout_secs, 5);
         assert!(!legacy.search_linked_objects);
         assert_eq!(legacy.search_linked_depth, 3);
