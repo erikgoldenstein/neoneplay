@@ -898,10 +898,39 @@ pub fn compute_edge_geometry(
     }
 }
 
-/// Minimum horizontal & vertical clearances enforced by `/layout` between any two cards
-/// so cards never touch and connecting arrows + label pills stay easy to read.
-pub const LAYOUT_MIN_GAP_X: f32 = 110.0;
-pub const LAYOUT_MIN_GAP_Y: f32 = 72.0;
+/// Base minimum horizontal & vertical clearances enforced by `/layout` between cards
+/// so cards never touch and connecting arrows + label pills + arrowheads stay clearly readable.
+pub const LAYOUT_MIN_GAP_X: f32 = 160.0;
+pub const LAYOUT_MIN_GAP_Y: f32 = 104.0;
+/// Maximum edge label pill width at 1x zoom (matches `canvas.rs` `.max_w(r(240.0))`).
+pub const EDGE_LABEL_MAX_WIDTH: f32 = 240.0;
+
+/// Estimate the rendered width of an edge label pill at 1x zoom (`text_xs` + horizontal padding).
+pub fn estimate_edge_label_width(label: &str) -> f32 {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    ((trimmed.chars().count() as f32) * 7.4 + 22.0).clamp(48.0, EDGE_LABEL_MAX_WIDTH)
+}
+
+/// Minimum horizontal gap between two cards connected by an edge with `label` so the entire
+/// label pill is readable and both the source dot and arrowhead tip remain clearly visible with margin.
+pub fn required_edge_gap_x(label: &str) -> f32 {
+    let pill_w = estimate_edge_label_width(label);
+    if pill_w <= 0.0 {
+        LAYOUT_MIN_GAP_X
+    } else {
+        LAYOUT_MIN_GAP_X.max(pill_w + 66.0)
+    }
+}
+
+/// Minimum vertical gap between two cards connected by `parallel_count` edges so stacked
+/// label pills and arrowhead tips remain clearly visible with light margin.
+pub fn required_edge_gap_y(parallel_count: usize) -> f32 {
+    let count = parallel_count.max(1) as f32;
+    LAYOUT_MIN_GAP_Y.max(72.0 + count * 32.0)
+}
 
 /// Built-in top-bar slash commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1073,8 +1102,14 @@ fn evaluate_component_layout(
 }
 
 /// Iteratively separate all overlapping/too-close card rectangles using minimum-translation-vector
-/// pushes so every pair maintains at least `LAYOUT_MIN_GAP_X` horizontally or `LAYOUT_MIN_GAP_Y` vertically.
-fn resolve_card_overlaps(positions: &mut [CanvasPoint], heights: &[f32], max_iters: usize) {
+/// pushes so every pair maintains at least its required horizontal or vertical clearance
+/// (wide enough for full edge label text, arrowheads, and a comfortable margin).
+fn resolve_card_overlaps(
+    positions: &mut [CanvasPoint],
+    heights: &[f32],
+    pair_min_gaps: &HashMap<(usize, usize), (f32, f32)>,
+    max_iters: usize,
+) {
     let n = positions.len();
     if n < 2 {
         return;
@@ -1088,8 +1123,12 @@ fn resolve_card_overlaps(positions: &mut [CanvasPoint], heights: &[f32], max_ite
                 let cjx = positions[j].x + CARD_WIDTH * 0.5;
                 let cjy = positions[j].y + heights[j] * 0.5;
 
-                let req_dx = CARD_WIDTH + LAYOUT_MIN_GAP_X;
-                let req_dy = (heights[i] + heights[j]) * 0.5 + LAYOUT_MIN_GAP_Y;
+                let (gap_x, gap_y) = pair_min_gaps
+                    .get(&(i, j))
+                    .copied()
+                    .unwrap_or((LAYOUT_MIN_GAP_X, LAYOUT_MIN_GAP_Y));
+                let req_dx = CARD_WIDTH + gap_x;
+                let req_dy = (heights[i] + heights[j]) * 0.5 + gap_y;
 
                 let dx = cjx - cix;
                 let dy = cjy - ciy;
@@ -1157,9 +1196,11 @@ pub fn compute_optimal_layout(
         })
         .collect();
 
-    // Build deduplicated undirected adjacency list
+    // Build deduplicated undirected adjacency list + per-pair label/parallel gap requirements
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_total];
     let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    let mut global_pair_max_gap_x: HashMap<(usize, usize), f32> = HashMap::new();
+    let mut global_pair_edge_count: HashMap<(usize, usize), usize> = HashMap::new();
     for e in edges {
         let (Some(&u), Some(&v)) = (
             uri_to_idx.get(e.source.as_str()),
@@ -1171,6 +1212,12 @@ pub fn compute_optimal_layout(
             continue;
         }
         let pair = if u < v { (u, v) } else { (v, u) };
+        let req_x = required_edge_gap_x(e.label.as_deref().unwrap_or(""));
+        global_pair_max_gap_x
+            .entry(pair)
+            .and_modify(|cur| *cur = cur.max(req_x))
+            .or_insert(req_x);
+        *global_pair_edge_count.entry(pair).or_insert(0) += 1;
         if edge_set.insert(pair) {
             adj[u].push(v);
             adj[v].push(u);
@@ -1227,12 +1274,21 @@ pub fn compute_optimal_layout(
         }
         let mut local_adj: Vec<Vec<usize>> = vec![Vec::new(); m];
         let mut local_edges: Vec<(usize, usize)> = Vec::new();
+        let mut local_pair_gaps: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
         for (li, &gi) in comp.iter().enumerate() {
             for &gj in &adj[gi] {
                 if let Some(&lj) = g2l.get(&gj) {
                     local_adj[li].push(lj);
                     if li < lj {
                         local_edges.push((li, lj));
+                        let gpair = if gi < gj { (gi, gj) } else { (gj, gi) };
+                        let gx = global_pair_max_gap_x
+                            .get(&gpair)
+                            .copied()
+                            .unwrap_or(LAYOUT_MIN_GAP_X);
+                        let cnt = global_pair_edge_count.get(&gpair).copied().unwrap_or(1);
+                        let gy = required_edge_gap_y(cnt);
+                        local_pair_gaps.insert((li, lj), (gx, gy));
                     }
                 }
             }
@@ -1314,10 +1370,25 @@ pub fn compute_optimal_layout(
             }
         }
 
-        // Initial layered coordinates with vertical neighbor alignment
+        // Initial layered coordinates with label-aware column widths and vertical neighbor alignment
         let mut positions = vec![CanvasPoint { x: 0.0, y: 0.0 }; m];
+        let mut cur_layer_x = 0.0_f32;
         for (l, layer) in layers.iter().enumerate() {
-            let x = l as f32 * (CARD_WIDTH + LAYOUT_MIN_GAP_X);
+            if l > 0 {
+                let mut col_gap_x = LAYOUT_MIN_GAP_X;
+                for &u in layer {
+                    for &v in &local_adj[u] {
+                        if layer_of[v] + 1 == l {
+                            let lpair = if u < v { (u, v) } else { (v, u) };
+                            if let Some(&(gx, _)) = local_pair_gaps.get(&lpair) {
+                                col_gap_x = col_gap_x.max(gx);
+                            }
+                        }
+                    }
+                }
+                cur_layer_x += CARD_WIDTH + col_gap_x;
+            }
+            let x = cur_layer_x;
             let total_h: f32 = layer.iter().map(|&u| local_heights[u]).sum::<f32>()
                 + (layer.len().saturating_sub(1) as f32) * LAYOUT_MIN_GAP_Y;
             let desired_center_y = if l == 0 {
@@ -1341,7 +1412,7 @@ pub fn compute_optimal_layout(
                 cur_y += local_heights[u] + LAYOUT_MIN_GAP_Y;
             }
         }
-        resolve_card_overlaps(&mut positions, &local_heights, 40);
+        resolve_card_overlaps(&mut positions, &local_heights, &local_pair_gaps, 40);
 
         let (mut best_cross, mut best_dist) =
             evaluate_component_layout(&positions, &local_heights, &local_edges);
@@ -1369,7 +1440,7 @@ pub fn compute_optimal_layout(
                             x: ci.0 - CARD_WIDTH * 0.5,
                             y: ci.1 - local_heights[j] * 0.5,
                         };
-                        resolve_card_overlaps(&mut candidate, &local_heights, 30);
+                        resolve_card_overlaps(&mut candidate, &local_heights, &local_pair_gaps, 30);
                         let (c_cross, c_dist) =
                             evaluate_component_layout(&candidate, &local_heights, &local_edges);
                         if c_cross < best_cross
@@ -1407,7 +1478,7 @@ pub fn compute_optimal_layout(
                 candidate[i].x += (target_x - positions[i].x) * 0.22;
                 candidate[i].y += (target_y - positions[i].y) * 0.22;
             }
-            resolve_card_overlaps(&mut candidate, &local_heights, 50);
+            resolve_card_overlaps(&mut candidate, &local_heights, &local_pair_gaps, 50);
             let (c_cross, c_dist) =
                 evaluate_component_layout(&candidate, &local_heights, &local_edges);
             if c_cross < best_cross || (c_cross == best_cross && c_dist < best_dist - 0.5) {
@@ -1420,7 +1491,7 @@ pub fn compute_optimal_layout(
         }
 
         // Final strict overlap guarantee
-        resolve_card_overlaps(&mut positions, &local_heights, 120);
+        resolve_card_overlaps(&mut positions, &local_heights, &local_pair_gaps, 120);
 
         // Normalize component origin to (0, 0)
         let mut min_x = f32::INFINITY;
@@ -1532,6 +1603,77 @@ pub struct FullTextHit {
     pub rank: u8,
     pub snippet: String,
     pub matched_row_id: Option<String>,
+}
+
+/// Snapshot of canvas card & edge state for instant undo / redo (`Cmd+Z` / `Cmd+Shift+Z`).
+#[derive(Debug, Clone)]
+pub struct CanvasHistorySnapshot {
+    pub description: String,
+    pub nodes: HashMap<String, LoNodeState>,
+    pub edges: Vec<CanvasEdge>,
+    pub selected_nodes: HashSet<String>,
+    pub selected_lo_uri: Option<String>,
+}
+
+/// Bounded undo / redo history stack for canvas edits (moves, opens, deletes, layouts, expansions).
+#[derive(Debug, Default)]
+pub struct CanvasUndoStack {
+    pub undo: Vec<CanvasHistorySnapshot>,
+    pub redo: Vec<CanvasHistorySnapshot>,
+}
+
+impl CanvasUndoStack {
+    pub const MAX_ENTRIES: usize = 60;
+
+    pub fn push(&mut self, snapshot: CanvasHistorySnapshot) {
+        self.redo.clear();
+        self.undo.push(snapshot);
+        if self.undo.len() > Self::MAX_ENTRIES {
+            let excess = self.undo.len() - Self::MAX_ENTRIES;
+            self.undo.drain(0..excess);
+        }
+    }
+
+    pub fn pop_undo(
+        &mut self,
+        current_nodes: HashMap<String, LoNodeState>,
+        current_edges: Vec<CanvasEdge>,
+        current_selected_nodes: HashSet<String>,
+        current_selected_lo_uri: Option<String>,
+    ) -> Option<CanvasHistorySnapshot> {
+        let prev = self.undo.pop()?;
+        self.redo.push(CanvasHistorySnapshot {
+            description: prev.description.clone(),
+            nodes: current_nodes,
+            edges: current_edges,
+            selected_nodes: current_selected_nodes,
+            selected_lo_uri: current_selected_lo_uri,
+        });
+        Some(prev)
+    }
+
+    pub fn pop_redo(
+        &mut self,
+        current_nodes: HashMap<String, LoNodeState>,
+        current_edges: Vec<CanvasEdge>,
+        current_selected_nodes: HashSet<String>,
+        current_selected_lo_uri: Option<String>,
+    ) -> Option<CanvasHistorySnapshot> {
+        let next = self.redo.pop()?;
+        self.undo.push(CanvasHistorySnapshot {
+            description: next.description.clone(),
+            nodes: current_nodes,
+            edges: current_edges,
+            selected_nodes: current_selected_nodes,
+            selected_lo_uri: current_selected_lo_uri,
+        });
+        Some(next)
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
 }
 
 /// Active card drag operation (single card or multi-selected group moved in lockstep).
@@ -2388,5 +2530,85 @@ mod tests {
         let screen_cy = (200.0 + 160.0) * vp.zoom + vp.y;
         assert!((screen_cx - 640.0).abs() < 1.0);
         assert!((screen_cy - (HEADER_HEIGHT + (800.0 - HEADER_HEIGHT) * 0.5)).abs() < 1.0);
+    }
+
+    #[test]
+    fn label_aware_layout_and_canvas_undo_redo_stack() {
+        // Label-aware minimum gap leaves full room for long arrow labels + arrowhead + margin
+        let mut label_nodes = HashMap::new();
+        label_nodes.insert(
+            "http://example.org/lo/a".to_string(),
+            LoNodeState::new(
+                "http://example.org/lo/a".to_string(),
+                CanvasPoint { x: 0.0, y: 0.0 },
+            ),
+        );
+        label_nodes.insert(
+            "http://example.org/lo/b".to_string(),
+            LoNodeState::new(
+                "http://example.org/lo/b".to_string(),
+                CanvasPoint { x: 10.0, y: 0.0 },
+            ),
+        );
+        let long_label = "handlingInstructions";
+        let label_edges = vec![CanvasEdge {
+            id: "e-long".into(),
+            source: "http://example.org/lo/a".into(),
+            target: "http://example.org/lo/b".into(),
+            label: Some(long_label.into()),
+            predicate_iri: None,
+        }];
+        let spaced = compute_optimal_layout(&label_nodes, &label_edges, &HashMap::new(), None);
+        let pa = spaced["http://example.org/lo/a"];
+        let pb = spaced["http://example.org/lo/b"];
+        let h_card = label_nodes["http://example.org/lo/a"].estimated_card_height(false);
+        let horiz_gap = (pb.x - pa.x).abs() - CARD_WIDTH;
+        let vert_gap = (pb.y - pa.y).abs() - h_card;
+        let expected_pill_w = estimate_edge_label_width(long_label);
+        assert!(
+            horiz_gap >= expected_pill_w + 60.0 || vert_gap >= required_edge_gap_y(1) - 1.0,
+            "Expected either horizontal gap ({horiz_gap}) >= {} or vertical gap ({vert_gap}) >= {}",
+            expected_pill_w + 60.0,
+            required_edge_gap_y(1) - 1.0
+        );
+        // Verify the rendered edge geometry keeps the label pill cleanly clear of both cards & arrowhead
+        let anchors = compute_floating_edge_anchors(pa, CARD_WIDTH, h_card, pb, CARD_WIDTH, h_card);
+        let geom = compute_edge_geometry(
+            anchors,
+            CanvasViewport {
+                x: 0.0,
+                y: 0.0,
+                zoom: 1.0,
+            },
+            0.0,
+            1,
+        );
+        let dist_label_to_tip = ((geom.tip.0 - geom.label_pos.0).powi(2)
+            + (geom.tip.1 - geom.label_pos.1).powi(2))
+        .sqrt();
+        assert!(
+            dist_label_to_tip >= 45.0,
+            "Arrowhead tip should sit cleanly outside label pill with breathing room (got {dist_label_to_tip}px)"
+        );
+
+        // Undo / redo stack restores prior canvas states and clears redo on new edits
+        let mut stack = CanvasUndoStack::default();
+        stack.push(CanvasHistorySnapshot {
+            description: "Move card".into(),
+            nodes: label_nodes.clone(),
+            edges: label_edges.clone(),
+            selected_nodes: HashSet::new(),
+            selected_lo_uri: None,
+        });
+        let mut moved_nodes = label_nodes.clone();
+        moved_nodes.get_mut("http://example.org/lo/a").unwrap().position.x = 500.0;
+        let undone = stack
+            .pop_undo(moved_nodes.clone(), label_edges.clone(), HashSet::new(), None)
+            .unwrap();
+        assert_eq!(undone.nodes["http://example.org/lo/a"].position.x, 0.0);
+        let redone = stack
+            .pop_redo(undone.nodes, undone.edges, HashSet::new(), None)
+            .unwrap();
+        assert_eq!(redone.nodes["http://example.org/lo/a"].position.x, 500.0);
     }
 }

@@ -33,8 +33,11 @@
     </style>
     <script>
       window.addEventListener("keydown", function (e) {
-        if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "k" || e.key === "K")) {
-          e.preventDefault();
+        if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+          var k = e.key ? e.key.toLowerCase() : "";
+          if (k === "k" || k === "z" || k === "y") {
+            e.preventDefault();
+          }
         }
       });
       window.addEventListener("contextmenu", function (e) {

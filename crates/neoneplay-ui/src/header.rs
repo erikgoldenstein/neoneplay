@@ -280,6 +280,7 @@ impl NeonePlayApp {
                                         y: (140.0 - this.viewport.y) / this.viewport.zoom
                                             + (this.nodes.len() as f32) * 24.0,
                                     };
+                                    this.record_undo_snapshot("Add card");
                                     this.add_and_fetch_lo(uri.clone(), pos, cx);
                                     this.search_input.update(cx, |inp, cx| inp.set_value("", cx));
                                     this.add_node_mode = false;

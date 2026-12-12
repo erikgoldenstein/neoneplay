@@ -278,7 +278,7 @@ impl NeonePlayApp {
                         return None;
                     }
                     let (mx, my) = geom.label_pos;
-                    let wrap_w = (220.0 * viewport.zoom).max(90.0);
+                    let wrap_w = (260.0 * viewport.zoom).max(96.0);
                     let pill_h = 22.0 * viewport.zoom;
                     if !is_rect_in_viewport(
                         mx - wrap_w * 0.5,
@@ -302,7 +302,7 @@ impl NeonePlayApp {
                         .items_center()
                         .child(
                             div()
-                                .max_w(r(200.0))
+                                .max_w(r(240.0))
                                 .h(r(22.0))
                                 .px_2()
                                 .rounded_full()
@@ -435,6 +435,7 @@ impl NeonePlayApp {
                                 x: (mx - this.viewport.x) / this.viewport.zoom,
                                 y: (my - this.viewport.y) / this.viewport.zoom,
                             };
+                            this.record_undo_snapshot("Add card");
                             this.add_and_fetch_lo(uri, world, cx);
                             this.search_input.update(cx, |inp, cx| inp.set_value("", cx));
                         }
@@ -569,9 +570,25 @@ impl NeonePlayApp {
                             changed = true;
                         }
                     }
-                    if this.dragging_node.is_some() || this.panning_canvas.is_some() {
-                        this.dragging_node = None;
-                        this.panning_canvas = None;
+                    if let Some(drag) = this.dragging_node.take() {
+                        let moved = drag.initial_positions.iter().any(|(u, init)| {
+                            this.nodes.get(u).is_some_and(|n| {
+                                (n.position.x - init.x).abs() >= 1.0
+                                    || (n.position.y - init.y).abs() >= 1.0
+                            })
+                        });
+                        if moved {
+                            let desc = if drag.initial_positions.len() > 1 {
+                                format!("Move {} cards", drag.initial_positions.len())
+                            } else {
+                                "Move card".to_string()
+                            };
+                            this.record_undo_snapshot_with_positions(desc, &drag.initial_positions);
+                        }
+                        this.persist_config();
+                        changed = true;
+                    }
+                    if this.panning_canvas.take().is_some() {
                         this.persist_config();
                         changed = true;
                     }

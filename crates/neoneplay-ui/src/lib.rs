@@ -30,13 +30,14 @@ use std::rc::Rc;
 use uuid::Uuid;
 
 use crate::state::{
-    CARD_WIDTH, CardDragState, ExpansionState, HEADER_HEIGHT, HistoryViewMode, HubState,
-    LinkedSearchObject, LoNodeState, MarqueeSelection, MenuTab, NotificationEntry,
-    PendingSearchFocus, SearchLineHighlight, SearchMatch, SlashCommand, ToastMessage,
-    WorkflowSubTab, compute_focus_viewport, compute_optimal_layout, fit_viewport_to_nodes,
-    match_linked_object_full_text, match_loaded_node_full_text, matching_slash_commands,
-    parse_notification_timeout_secs, parse_search_linked_depth, resolve_slash_command,
-    sanitize_viewport, short_iri_name, short_uri_tail, tab_complete_slash_command,
+    CARD_WIDTH, CanvasHistorySnapshot, CanvasUndoStack, CardDragState, ExpansionState,
+    HEADER_HEIGHT, HistoryViewMode, HubState, LinkedSearchObject, LoNodeState, MarqueeSelection,
+    MenuTab, NotificationEntry, PendingSearchFocus, SearchLineHighlight, SearchMatch, SlashCommand,
+    ToastMessage, WorkflowSubTab, compute_focus_viewport, compute_optimal_layout,
+    fit_viewport_to_nodes, match_linked_object_full_text, match_loaded_node_full_text,
+    matching_slash_commands, parse_notification_timeout_secs, parse_search_linked_depth,
+    required_edge_gap_x, resolve_slash_command, sanitize_viewport, short_iri_name, short_uri_tail,
+    tab_complete_slash_command,
 };
 use crate::text_input::SimpleTextInput;
 use crate::theme::Theme;
@@ -144,6 +145,8 @@ pub struct NeonePlayApp {
     pub marquee_selection: Option<MarqueeSelection>,
     pub panning_canvas: Option<(f32, f32)>,
     pub pan_start_screen: Option<(f32, f32)>,
+    /// Undo / Redo history stack for canvas mutations (moves, opens, deletes, layouts, expansions).
+    pub undo_stack: CanvasUndoStack,
     /// Actual world-space card heights measured during GPUI `prepaint` for pixel-exact edge anchors.
     pub measured_card_heights: Rc<RefCell<HashMap<String, f32>>>,
     pub next_z_index: u64,
@@ -298,6 +301,7 @@ impl NeonePlayApp {
                             y: (140.0 - app.viewport.y) / app.viewport.zoom
                                 + (app.nodes.len() as f32) * 24.0,
                         };
+                        app.record_undo_snapshot("Add card");
                         app.add_and_fetch_lo(raw.clone(), pos, cx);
                         app.add_node_mode = false;
                         cx.spawn(async move |this, cx| {
@@ -457,6 +461,7 @@ impl NeonePlayApp {
             marquee_selection: None,
             panning_canvas: None,
             pan_start_screen: None,
+            undo_stack: CanvasUndoStack::default(),
             measured_card_heights: Rc::new(RefCell::new(HashMap::new())),
             next_z_index: 1,
             active_menu: None,
@@ -575,6 +580,90 @@ impl NeonePlayApp {
 
     pub fn invalidate_card_height(&self, uri: &str) {
         self.measured_card_heights.borrow_mut().remove(uri);
+    }
+
+    /// Capture the current canvas state onto the undo stack before a user-initiated mutation.
+    pub fn record_undo_snapshot(&mut self, description: impl Into<String>) {
+        self.undo_stack.push(CanvasHistorySnapshot {
+            description: description.into(),
+            nodes: self.nodes.clone(),
+            edges: self.edges.clone(),
+            selected_nodes: self.hub.selected_nodes.clone(),
+            selected_lo_uri: self.hub.selected_lo_uri.clone(),
+        });
+    }
+
+    /// Capture a pre-drag snapshot using each dragged card's starting position (called on drag end).
+    pub fn record_undo_snapshot_with_positions(
+        &mut self,
+        description: impl Into<String>,
+        initial_positions: &[(String, CanvasPoint)],
+    ) {
+        let mut nodes_before = self.nodes.clone();
+        for (uri, pos) in initial_positions {
+            if let Some(n) = nodes_before.get_mut(uri) {
+                n.position = *pos;
+            }
+        }
+        self.undo_stack.push(CanvasHistorySnapshot {
+            description: description.into(),
+            nodes: nodes_before,
+            edges: self.edges.clone(),
+            selected_nodes: self.hub.selected_nodes.clone(),
+            selected_lo_uri: self.hub.selected_lo_uri.clone(),
+        });
+    }
+
+    fn apply_history_snapshot(&mut self, snap: CanvasHistorySnapshot, cx: &mut Context<Self>) {
+        self.nodes = snap.nodes;
+        self.edges = snap.edges;
+        self.hub.selected_nodes = snap.selected_nodes;
+        self.hub.selected_lo_uri = snap.selected_lo_uri;
+        self.measured_card_heights.borrow_mut().clear();
+        self.dragging_node = None;
+        self.marquee_selection = None;
+        self.card_editor.adding_on_card = None;
+        self.card_editor.editing_row = None;
+        self.linked_search_crawled_depth = 0;
+        self.next_z_index = self
+            .nodes
+            .values()
+            .map(|n| n.z_index)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// Undo the latest canvas action (`Cmd+Z` / `Ctrl+Z`).
+    pub fn undo_canvas(&mut self, cx: &mut Context<Self>) {
+        let Some(prev) = self.undo_stack.pop_undo(
+            self.nodes.clone(),
+            self.edges.clone(),
+            self.hub.selected_nodes.clone(),
+            self.hub.selected_lo_uri.clone(),
+        ) else {
+            return;
+        };
+        let desc = prev.description.clone();
+        self.apply_history_snapshot(prev, cx);
+        self.show_toast(format!("Undid: {desc}"), false, cx);
+    }
+
+    /// Redo the most recently undone canvas action (`Cmd+Shift+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`).
+    pub fn redo_canvas(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self.undo_stack.pop_redo(
+            self.nodes.clone(),
+            self.edges.clone(),
+            self.hub.selected_nodes.clone(),
+            self.hub.selected_lo_uri.clone(),
+        ) else {
+            return;
+        };
+        let desc = next.description.clone();
+        self.apply_history_snapshot(next, cx);
+        self.show_toast(format!("Redid: {desc}"), false, cx);
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -1205,6 +1294,7 @@ impl NeonePlayApp {
         cx: &mut Context<Self>,
     ) {
         self.search_results_dismissed = true;
+        self.root_focus_handle.focus(window, cx);
         let vp_sz = window.viewport_size();
         let vw: f32 = vp_sz.width.into();
         let vh: f32 = vp_sz.height.into();
@@ -1216,6 +1306,7 @@ impl NeonePlayApp {
             return;
         }
 
+        self.record_undo_snapshot(format!("Open linked '{}'", short_uri_tail(&uri)));
         self.pending_search_focus = Some(PendingSearchFocus {
             uri: uri.clone(),
             query,
@@ -1249,7 +1340,7 @@ impl NeonePlayApp {
             self.add_and_fetch_lo(uri.clone(), pos, cx);
         } else {
             for (parent_uri, child_uri, edge_label, pred_iri) in chain {
-                self.spawn_single_link(
+                self.spawn_single_link_inner(
                     &parent_uri,
                     child_uri.clone(),
                     edge_label,
@@ -1391,6 +1482,9 @@ impl NeonePlayApp {
     }
 
     pub fn toggle_card_expansion(&mut self, uri: &str, cx: &mut Context<Self>) {
+        if self.nodes.contains_key(uri) {
+            self.record_undo_snapshot("Toggle card detail");
+        }
         if let Some(n) = self.nodes.get_mut(uri) {
             n.prev_body_height = match n.expansion {
                 ExpansionState::Closed => 0.0,
@@ -1915,7 +2009,7 @@ impl NeonePlayApp {
                     }
                 }
                 if pruned_missing {
-                    app.remove_node(&uri, cx);
+                    app.remove_node_inner(&uri, cx);
                     app.show_toast(
                         format!(
                             "Removed missing object '{}' from saved canvas (404 Not Found)",
@@ -2009,12 +2103,17 @@ impl NeonePlayApp {
         };
         let origin = node.position;
         let links = node.links.clone();
+        if links.is_empty() {
+            return;
+        }
+        self.record_undo_snapshot(format!("Open {} linked card(s)", links.len()));
         let count = links.len() as f32;
         let offset = -0.5 * (count - 1.0) * 260.0;
 
         for (idx, link) in links.into_iter().enumerate() {
+            let gap_x = required_edge_gap_x(&link.label);
             let target_pos = CanvasPoint {
-                x: origin.x + CARD_WIDTH + 180.0,
+                x: origin.x + CARD_WIDTH + gap_x,
                 y: origin.y + offset + (idx as f32) * 260.0,
             };
             if !self.nodes.contains_key(&link.target_uri) {
@@ -2039,14 +2138,27 @@ impl NeonePlayApp {
         predicate_iri: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.record_undo_snapshot(format!("Open linked '{}'", short_uri_tail(&target_uri)));
+        self.spawn_single_link_inner(source_uri, target_uri, label, predicate_iri, cx);
+    }
+
+    fn spawn_single_link_inner(
+        &mut self,
+        source_uri: &str,
+        target_uri: String,
+        label: String,
+        predicate_iri: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(origin) = self.nodes.get(source_uri).map(|n| n.position) else {
             return;
         };
+        let gap_x = required_edge_gap_x(&label);
         if !self.nodes.contains_key(&target_uri) {
             self.add_and_fetch_lo(
                 target_uri.clone(),
                 CanvasPoint {
-                    x: origin.x + CARD_WIDTH + 140.0,
+                    x: origin.x + CARD_WIDTH + gap_x,
                     y: origin.y,
                 },
                 cx,
@@ -2058,6 +2170,13 @@ impl NeonePlayApp {
     }
 
     pub fn remove_node(&mut self, uri: &str, cx: &mut Context<Self>) {
+        if self.nodes.contains_key(uri) {
+            self.record_undo_snapshot(format!("Remove '{}'", short_uri_tail(uri)));
+        }
+        self.remove_node_inner(uri, cx);
+    }
+
+    fn remove_node_inner(&mut self, uri: &str, cx: &mut Context<Self>) {
         self.nodes.remove(uri);
         self.edges.retain(|e| e.source != uri && e.target != uri);
         self.hub.selected_nodes.remove(uri);
@@ -2533,6 +2652,7 @@ impl NeonePlayApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(uri) => {
                     app.active_menu = None;
+                    app.record_undo_snapshot(format!("Create '{}'", short_uri_tail(&uri)));
                     app.show_toast(format!("Created {uri}"), false, cx);
                     let pos = CanvasPoint {
                         x: 160.0 + (app.nodes.len() as f32) * 40.0,
@@ -2674,6 +2794,9 @@ impl NeonePlayApp {
     }
 
     pub fn clear_canvas(&mut self, cx: &mut Context<Self>) {
+        if !self.nodes.is_empty() {
+            self.record_undo_snapshot(format!("Clear {} card(s)", self.nodes.len()));
+        }
         self.nodes.clear();
         self.edges.clear();
         self.measured_card_heights.borrow_mut().clear();
@@ -2695,6 +2818,13 @@ impl NeonePlayApp {
         if self.nodes.is_empty() {
             self.show_toast("No cards on canvas to expand", false, cx);
             return;
+        }
+        if self
+            .nodes
+            .values()
+            .any(|n| n.expansion != ExpansionState::Expanded)
+        {
+            self.record_undo_snapshot("Expand all cards");
         }
         let mut changed = 0usize;
         let uris: Vec<String> = self.nodes.keys().cloned().collect();
@@ -2731,6 +2861,13 @@ impl NeonePlayApp {
         if self.nodes.is_empty() {
             self.show_toast("No cards on canvas to collapse", false, cx);
             return;
+        }
+        if self
+            .nodes
+            .values()
+            .any(|n| n.expansion != ExpansionState::Closed)
+        {
+            self.record_undo_snapshot("Collapse all cards");
         }
         let uris: Vec<String> = self.nodes.keys().cloned().collect();
         for uri in &uris {
@@ -2784,6 +2921,7 @@ impl NeonePlayApp {
             self.show_toast("No cards on canvas to lay out", false, cx);
             return;
         }
+        self.record_undo_snapshot("Auto-layout canvas");
         let new_positions = {
             let heights = self.measured_card_heights.borrow();
             compute_optimal_layout(
@@ -2866,6 +3004,7 @@ impl NeonePlayApp {
                 .update(cx, |inp, cx| inp.set_value("", cx));
         }
         self.add_node_mode = false;
+        self.root_focus_handle.focus(window, cx);
         match cmd {
             SlashCommand::ExpandFull => self.expand_all_cards_full(cx),
             SlashCommand::Layout => self.auto_layout_canvas(window, cx),
@@ -3215,13 +3354,31 @@ impl Render for NeonePlayApp {
             .track_focus(&self.root_focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let mods = &event.keystroke.modifiers;
-                if (mods.control || mods.platform)
-                    && !mods.alt
-                    && event.keystroke.key.eq_ignore_ascii_case("k")
-                {
+                let primary = mods.control || mods.platform;
+                if primary && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("k") {
                     this.focus_search_bar(window, cx);
                     cx.stop_propagation();
                     return;
+                }
+                let in_text_input = this.active_menu.is_some()
+                    || this.search_input.read(cx).focus_handle.is_focused(window)
+                    || this.card_editor.editing_row.is_some()
+                    || this.card_editor.adding_on_card.is_some();
+                if primary && !mods.alt && !in_text_input {
+                    if event.keystroke.key.eq_ignore_ascii_case("z") {
+                        if mods.shift {
+                            this.redo_canvas(cx);
+                        } else {
+                            this.undo_canvas(cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !mods.shift && event.keystroke.key.eq_ignore_ascii_case("y") {
+                        this.redo_canvas(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 if event.keystroke.key == "escape" {
                     if this.notification_center_open {
